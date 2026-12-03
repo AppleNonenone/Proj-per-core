@@ -1,0 +1,120 @@
+import colorsys, math, random
+from sim import SimPlatform      # 하드웨어 단계: from pi_platform import PiPlatform
+from brain import make_brain
+from persona import load_persona
+
+
+class Core:
+    def __init__(self, platform, brain, persona):
+        self.p, self.brain = platform, brain
+        self.persona = persona
+        self.music, self.custom = False, None
+        self.goto("SLEEP")
+
+    def goto(self, s):
+        self.state, self.t, self.blinked, self.turn_done = s, 0.0, False, False
+        self.next_blink = random.uniform(3, 6)
+        print("[state]", s)
+        if s == "LISTEN": self.brain.set_listening(True)
+        if s == "SLEEP": self.brain.set_listening(False)
+
+    def eye(self, openness, color):
+        self.p.set_eye(openness, color)
+        for pin, c in zip(("EYE_R", "EYE_G", "EYE_B"), color):
+            self.p.write_pin(pin, c / 255)
+
+    def handle(self, ev):
+        k = ev[0]
+        if k == "wake_word" and self.state == "SLEEP":
+            print("[wake word]", ev[1])
+            self.goto("WAKE")
+        elif k == "speech_start" and self.state == "LISTEN":
+            self.t = 0.0
+        elif k == "speech_end" and self.state == "LISTEN":
+            self.goto("THINK")
+        elif k == "audio_start":
+            print(f"[latency] 마지막 발화 → 첫 응답음: {ev[1]:.2f}s")
+            if self.state in ("LISTEN", "THINK"): self.goto("SPEAK")
+        elif k == "turn_done":
+            self.turn_done = True
+        elif k == "text":
+            print(f"  {'나' if ev[1] == 'user' else '코어'}: {ev[2]}")
+        elif k == "tool":
+            print("[tool]", ev[1], ev[2])
+            if ev[1] == "set_eye_color":
+                self.custom = self.persona.named_eye_colors.get(
+                    str(ev[2].get("color", "")).lower(), self.custom)
+            elif ev[1] == "set_music":
+                self.music = bool(ev[2].get("on"))
+        elif k in ("status", "error"):
+            print(f"[{k}]", ev[1])
+            self.p.set_status(ev[1], error=(k == "error"))
+
+    def update(self, dt, events):
+        self.t += dt
+        if "music" in events:
+            self.music = not self.music
+            print("[music]", "ON" if self.music else "OFF")
+        if "wake" in events and self.state == "SLEEP":
+            self.goto("WAKE")
+        for ev in self.brain.poll(dt):
+            self.handle(ev)
+        s, t = self.state, self.t
+
+        if s == "SLEEP":
+            if self.music:
+                rgb = colorsys.hsv_to_rgb((t * 0.15) % 1, 0.8, 1)
+                self.eye(0.45, tuple(int(c * 255) for c in rgb))
+            else:
+                self.eye(0.0, self.persona.eye_colors["sleep"])
+        elif s == "WAKE":
+            self.eye(1.0, self.persona.eye_colors["wake"])
+            if t > 0.45 and not self.blinked:
+                self.p.blink(); self.blinked = True
+            if t > 0.9: self.goto("LISTEN")
+        elif s == "LISTEN":
+            self.eye(1.0, self.custom or self.persona.eye_colors["listen"])
+            if t > self.persona.listen_timeout_seconds: self.goto("SLEEP")
+        elif s == "THINK":
+            self.eye(0.8 + 0.2 * math.sin(t * 8), self.persona.eye_colors["think"])
+            if t > 10: self.goto("LISTEN")
+        elif s == "SPEAK":
+            lv = min(1.0, self.brain.level * 2)
+            self.eye(0.75 + 0.25 * lv, self.custom or self.persona.eye_colors["speak"])
+            if (self.turn_done and not self.brain.is_playing) or t > 60:
+                self.goto("LISTEN")
+
+        if s == "LISTEN" and t > self.next_blink:
+            self.p.blink(); self.next_blink = t + random.uniform(3, 6)
+
+        self.p.write_pin("MIC_ON", 1 if s in ("LISTEN", "THINK") else 0)
+        self.p.write_pin("AMP_EN", 1 if (s == "SPEAK" or self.music) else 0)
+        self.p.write_pin("LCD_BL", 0.0 if (s == "SLEEP" and not self.music) else 1.0)
+
+
+if __name__ == "__main__":
+    persona = load_persona()
+    plat = SimPlatform(persona.eye_colors["sleep"])
+    brain = make_brain(persona)
+    plat.set_live_models(brain.available_models, brain.model)
+    brain.set_audio_devices(input_device=plat.input_device,
+                            output_device=plat.output_device)
+    brain.start()
+    core = Core(plat, brain, persona)
+    while True:
+        ev = plat.poll_events()
+        if "quit" in ev: break
+        for event in ev:
+            if isinstance(event, tuple) and event[0] == "audio_device":
+                _, direction, device_index = event
+                if direction == "input":
+                    brain.set_audio_devices(input_device=device_index)
+                else:
+                    brain.set_audio_devices(output_device=device_index)
+                plat.set_status(f"{direction} 장치를 변경했습니다.")
+            elif isinstance(event, tuple) and event[0] == "live_model":
+                brain.set_model(event[1])
+                plat.set_status(f"Live 모델 변경 중: {event[1]}")
+        plat.set_audio_levels(brain.mic_level, brain.level)
+        core.update(plat.render(), ev)
+    brain.close()

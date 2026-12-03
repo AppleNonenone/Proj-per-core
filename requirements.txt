@@ -1,0 +1,5 @@
+pygame
+numpy
+sounddevice
+google-genai
+vosk
