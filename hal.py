@@ -19,7 +19,7 @@ class Platform(ABC):
     def blink(self): ...
 
     @abstractmethod
-    def poll_events(self) -> list: ...   # "wake" | "music" | "quit"
+    def poll_events(self) -> list: ...   # "wake" | "quit"
 
     @abstractmethod
     def render(self) -> float: ...       # 한 프레임 처리 후 dt(초) 반환

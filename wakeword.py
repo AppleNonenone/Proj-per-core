@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 
-WAKE_WORD = "WHEATLEY"
+WAKE_WORD = "APEX"
 SAMPLE_RATE = 16000
 
 
@@ -18,9 +18,9 @@ def contains_wake_word(text, wake_word=WAKE_WORD):
     if any(words[index:index + len(target)] == target
            for index in range(len(words) - len(target) + 1)):
         return True
-    if target == ["wheatley"]:
-        return "wheatly" in words or any(
-            words[index:index + 2] == ["wheat", "lee"]
+    if target == ["apex"]:
+        return "apex" in words or any(
+            words[index:index + 2] == ["a", "pex"]
             for index in range(len(words) - 1)
         )
     return False
@@ -59,7 +59,7 @@ class WakeWordDetector:
         except queue.Full:
             if not self._overflow_reported:
                 self._overflow_reported = True
-                self._on_error("WHEATLEY 감지 오디오가 밀리고 있습니다.")
+                self._on_error("APEX 감지 오디오가 밀리고 있습니다.")
 
     def close(self):
         self._closed = True

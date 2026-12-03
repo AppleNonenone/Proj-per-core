@@ -1,4 +1,4 @@
-import colorsys, math, random
+import math, random
 from sim import SimPlatform      # 하드웨어 단계: from pi_platform import PiPlatform
 from brain import make_brain
 from persona import load_persona
@@ -8,7 +8,7 @@ class Core:
     def __init__(self, platform, brain, persona):
         self.p, self.brain = platform, brain
         self.persona = persona
-        self.music, self.custom = False, None
+        self.custom = None
         self.goto("SLEEP")
 
     def goto(self, s):
@@ -44,17 +44,12 @@ class Core:
             if ev[1] == "set_eye_color":
                 self.custom = self.persona.named_eye_colors.get(
                     str(ev[2].get("color", "")).lower(), self.custom)
-            elif ev[1] == "set_music":
-                self.music = bool(ev[2].get("on"))
         elif k in ("status", "error"):
             print(f"[{k}]", ev[1])
             self.p.set_status(ev[1], error=(k == "error"))
 
     def update(self, dt, events):
         self.t += dt
-        if "music" in events:
-            self.music = not self.music
-            print("[music]", "ON" if self.music else "OFF")
         if "wake" in events and self.state == "SLEEP":
             self.goto("WAKE")
         for ev in self.brain.poll(dt):
@@ -62,11 +57,7 @@ class Core:
         s, t = self.state, self.t
 
         if s == "SLEEP":
-            if self.music:
-                rgb = colorsys.hsv_to_rgb((t * 0.15) % 1, 0.8, 1)
-                self.eye(0.45, tuple(int(c * 255) for c in rgb))
-            else:
-                self.eye(0.0, self.persona.eye_colors["sleep"])
+            self.eye(0.0, self.persona.eye_colors["sleep"])
         elif s == "WAKE":
             self.eye(1.0, self.persona.eye_colors["wake"])
             if t > 0.45 and not self.blinked:
@@ -88,8 +79,8 @@ class Core:
             self.p.blink(); self.next_blink = t + random.uniform(3, 6)
 
         self.p.write_pin("MIC_ON", 1 if s in ("LISTEN", "THINK") else 0)
-        self.p.write_pin("AMP_EN", 1 if (s == "SPEAK" or self.music) else 0)
-        self.p.write_pin("LCD_BL", 0.0 if (s == "SLEEP" and not self.music) else 1.0)
+        self.p.write_pin("AMP_EN", 1 if s == "SPEAK" else 0)
+        self.p.write_pin("LCD_BL", 0.0 if s == "SLEEP" else 1.0)
 
 
 if __name__ == "__main__":

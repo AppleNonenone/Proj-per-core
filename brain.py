@@ -443,9 +443,6 @@ def live_session_config(model, persona: Persona):
              "type": "string", "enum": list(persona.named_eye_colors),
              "description": f"One of: {color_names}"}},
              "required": ["color"]}},
-        {"name": "set_music", "description": "Turn music playback on or off.",
-         "parameters": {"type": "object", "properties": {"on": {"type": "boolean"}},
-                        "required": ["on"]}},
     ]}]
     system_instruction = (
         f"You are {persona.name}. {persona.personality_prompt} "

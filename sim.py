@@ -15,7 +15,7 @@ class SimPlatform(Platform):
     def __init__(self, sleep_color=(40, 50, 90)):
         pygame.init()
         self.screen = pygame.display.set_mode((W, H))
-        pygame.display.set_caption("Core Simulator  [SPACE]=호출  [M]=음악  [ESC]=종료")
+        pygame.display.set_caption("Core Simulator  [SPACE]=호출  [ESC]=종료")
         self.font = pygame.font.SysFont("malgungothic,consolas", 14)
         self.small_font = pygame.font.SysFont("malgungothic,consolas", 12)
         self.clock = pygame.time.Clock()
@@ -137,7 +137,6 @@ class SimPlatform(Platform):
                 ev.append("quit")
             elif e.type == pygame.KEYDOWN:
                 if e.key == pygame.K_SPACE: ev.append("wake")
-                elif e.key == pygame.K_m: ev.append("music")
                 elif e.key == pygame.K_ESCAPE: ev.append("quit")
             elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
                 if 54 <= e.pos[1] <= 88:
