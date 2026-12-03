@@ -15,13 +15,13 @@ RGB channels are integers from `0` to `255`. The API key belongs in `.env`, not 
 `persona.json`. The optional `GEMINI_LIVE_MODEL` process environment variable
 overrides the model in `persona.json`.
 
-## Local wake-word model
+## Setup and run
 
-The English Vosk model is stored locally at
-`models/vosk-model-small-en-us-0.15` and is excluded from version control. If it
-is missing, download and extract
-[`vosk-model-small-en-us-0.15.zip`](https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip)
-to that directory.
+Run `run.bat` to set up and launch the app. On first run it creates `.venv`,
+installs the packages in `requirements.txt`, and downloads and extracts the
+English Vosk wake-word model to `models/vosk-model-small-en-us-0.15`. Python 3
+and an internet connection are required for first-time setup. The environment
+and model are excluded from version control.
 
-Run the app with `run.bat`, or start it with
-`.venv\Scripts\python.exe main.py`.
+The Gemini API key is requested only when no key is available in the environment
+or `.env`. A key entered at the prompt is saved to `.env` for later runs.
