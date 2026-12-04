@@ -1,5 +1,5 @@
 """두뇌 모듈.
-- FakeBrain       : API 키 없이 흐름만 테스트 (스크립트된 가짜 대화 1턴)
+- FakeBrain       : API 키 없이 UI 흐름만 테스트 (응답 음성 없음)
 - GeminiLiveBrain : Gemini Live API + PC 마이크/스피커 (실제 대화)
 
 인터페이스(둘 다 동일): start(), set_listening(bool), poll(dt)->이벤트 리스트,
@@ -7,7 +7,7 @@ is_playing, level(0~1, 출력 음량), close()
 이벤트: ("speech_start",) ("speech_end",) ("audio_start", 지연초) ("turn_done",)
         ("text", "user"|"core", str) ("tool", name, args) ("status"|"error", str)
 """
-import asyncio, collections, math, os, queue, random, threading, time
+import asyncio, collections, os, queue, threading, time
 
 from persona import Persona, save_persona_model
 from hal import MOTOR_MODELS
@@ -18,12 +18,13 @@ LIVE_MODEL_CANDIDATES = (
     "gemini-3.1-flash-live-preview",
 )
 LIVE_API_VERSION = "v1beta"
+VOICE_START_BLOCKS = 3
 
 
 class FakeBrain:
     def __init__(self, model, available_models=None):
-        self.stage, self.t, self.turns_left = None, 0.0, 1
         self.is_playing, self.level, self.mic_level = False, 0.0, 0.0
+        self.listening = False
         self.input_device, self.output_device = None, None
         self.model = model
         self.available_models = list(available_models or LIVE_MODEL_CANDIDATES)
@@ -41,28 +42,11 @@ class FakeBrain:
         self.model = model
 
     def set_listening(self, on):
-        if not on:
-            self.turns_left, self.stage = 1, None
-        elif self.turns_left > 0 and self.stage is None:
-            self.turns_left -= 1
-            self.stage, self.t = "wait", 0.0
+        self.listening = on
+        self.is_playing, self.level = False, 0.0
 
-    def poll(self, dt):
-        ev, self.t = [], self.t + dt
-        if self.stage == "wait" and self.t > 1.0:
-            ev.append(("speech_start",)); self.stage, self.t = "talk", 0.0
-        elif self.stage == "talk" and self.t > 1.2:
-            ev.append(("speech_end",)); self.stage, self.t = "think", 0.0
-            self.think = random.uniform(0.7, 1.3)
-        elif self.stage == "think" and self.t > self.think:
-            ev += [("audio_start", self.think), ("text", "core", "(가짜 응답) 안녕하세요, 저는 코어예요.")]
-            self.is_playing, self.stage, self.t = True, "speak", 0.0
-        elif self.stage == "speak":
-            self.level = 0.5 + 0.5 * math.sin(self.t * 14)
-            if self.t > 2.5:
-                ev.append(("turn_done",))
-                self.is_playing, self.stage, self.level = False, None, 0.0
-        return ev
+    def poll(self, _dt):
+        return []
 
 
 class GeminiLiveBrain:
@@ -81,18 +65,21 @@ class GeminiLiveBrain:
         if model not in self.available_models:
             self.available_models.insert(0, model)
         self.events = queue.Queue()
-        self.vad_thr = float(os.getenv("VAD_THRESHOLD", "500"))      # 마이크 감도
+        self.vad_thr = float(os.getenv("VAD_THRESHOLD", "250"))      # 마이크 감도
         self.half_duplex = os.getenv("HEADPHONES") != "1"            # 스피커 에코 방지
         self._listening = False
         self._play, self._lock = bytearray(), threading.Lock()
         self._loop, self._mic_q = None, None
         self._in_speech, self._last_voice, self._turn_audio = False, 0.0, False
+        self._voice_streak = 0
+        self._ignore_mic_until = 0.0
         self.level, self.mic_level = 0.0, 0.0
         self.input_device, self.output_device = None, None
         self._audio_started = False
         self._wake_detector = None
         self._pre_roll = collections.deque(maxlen=64)
         self._pre_roll_lock = threading.Lock()
+        self._queue_overflow_reported = False
         self._model_change, self._shutdown = None, None
         self._stopping = threading.Event()
         self._thread = None
@@ -104,7 +91,9 @@ class GeminiLiveBrain:
 
     def set_listening(self, on):
         self._listening = on
-        self._in_speech = False
+        if not on:
+            self._in_speech = False
+            self._voice_streak = 0
 
     def poll(self, dt):
         out = []
@@ -207,56 +196,116 @@ class GeminiLiveBrain:
         self.client.close()
 
     # ---------- 오디오 콜백 (PortAudio 스레드) ----------
+    def _rms(self, data):
+        samples = self.np.frombuffer(data, dtype=self.np.int16).astype(self.np.float32)
+        return float(self.np.sqrt(self.np.mean(samples ** 2))) if samples.size else 0.0
+
     def _on_mic(self, indata, frames, t, status):
         data = bytes(indata)
-        rms = float(self.np.sqrt(self.np.mean(self.np.frombuffer(data, dtype=self.np.int16).astype(self.np.float32) ** 2)))
+        now = time.monotonic()
+        captured_at = now - frames / self.IN_RATE
+        rms = self._rms(data)
         self.mic_level = min(1.0, rms / 8000)
+        if self.half_duplex and (
+                self.is_playing or now < self._ignore_mic_until):
+            self._in_speech = False
+            self._voice_streak = 0
+            with self._pre_roll_lock:
+                self._pre_roll.clear()
+            return
         with self._pre_roll_lock:
-            self._pre_roll.append(data)
+            self._pre_roll.append((captured_at, data))
         if not self._listening:
             if self._wake_detector is not None:
-                self._wake_detector.submit(data)
+                self._wake_detector.submit(data, captured_at)
             self._in_speech = False
+            self._voice_streak = 0
             return
         if self._loop is None:
             self._in_speech = False
+            self._voice_streak = 0
             return
-        if self.half_duplex and self.is_playing:
-            self._in_speech = False
-            return
-        now = time.monotonic()
         if rms > self.vad_thr:
             self._last_voice = now
-            if not self._in_speech:
-                self._in_speech = True
-                self.events.put(("speech_start",))
-        elif self._in_speech and now - self._last_voice > 0.8:
-            self._in_speech = False
-            self.events.put(("speech_end",))
-        self._loop.call_soon_threadsafe(self._enqueue, data)
+            if self._in_speech:
+                self._loop.call_soon_threadsafe(self._enqueue, data)
+            else:
+                self._voice_streak += 1
+                if self._voice_streak >= VOICE_START_BLOCKS:
+                    self._voice_streak = 0
+                    self._in_speech = True
+                    self.events.put(("speech_start",))
+                    with self._pre_roll_lock:
+                        recent_audio = list(self._pre_roll)[-6:]
+                    for _, buffered_chunk in recent_audio:
+                        self._loop.call_soon_threadsafe(
+                            self._enqueue, buffered_chunk)
+        elif self._in_speech:
+            self._voice_streak = 0
+            self._loop.call_soon_threadsafe(self._enqueue, data)
+            if now - self._last_voice > 0.8:
+                self._in_speech = False
+                self.events.put(("speech_end",))
+                self._loop.call_soon_threadsafe(self._enqueue_audio_end)
+        else:
+            self._voice_streak = 0
 
-    def _on_wake_word(self, phrase):
+    def _on_wake_word(self, phrase, wake_ended_at=None):
         loop = self._loop
         if loop is None or self._listening:
             return
         with self._pre_roll_lock:
             buffered_audio = list(self._pre_roll)
             self._pre_roll.clear()
+        wake_ended_at = time.monotonic() if wake_ended_at is None else wake_ended_at
+        followup_audio = []
+        voiced_streak = 0
+        has_followup_speech = False
+        last_voice = wake_ended_at
+        for captured_at, chunk in buffered_audio:
+            sample_offset = max(
+                0, int((wake_ended_at - captured_at) * self.IN_RATE))
+            chunk = chunk[min(len(chunk), sample_offset * 2):]
+            if not chunk:
+                continue
+            followup_audio.append(chunk)
+            if self._rms(chunk) > self.vad_thr:
+                voiced_streak += 1
+                if voiced_streak >= VOICE_START_BLOCKS:
+                    has_followup_speech = True
+                last_voice = captured_at + sample_offset / self.IN_RATE + (
+                    len(chunk) / (2 * self.IN_RATE))
+            else:
+                voiced_streak = 0
         self._listening = True
-        self._in_speech = True
-        self._last_voice = time.monotonic()
-        for chunk in buffered_audio:
-            loop.call_soon_threadsafe(self._enqueue, chunk)
+        self._in_speech = has_followup_speech
+        self._voice_streak = 0
+        if self._in_speech:
+            self._last_voice = last_voice
+            for chunk in followup_audio:
+                loop.call_soon_threadsafe(self._enqueue, chunk)
         self.events.put(("wake_word", phrase))
 
     def _enqueue(self, data):
-        try: self._mic_q.put_nowait(data)
-        except asyncio.QueueFull: pass
+        try:
+            self._mic_q.put_nowait(data)
+        except asyncio.QueueFull:
+            if not self._queue_overflow_reported:
+                self._queue_overflow_reported = True
+                self.events.put(("error", "Gemini 입력 오디오 큐가 가득 찼습니다."))
+
+    def _enqueue_audio_end(self):
+        try:
+            self._mic_q.put_nowait(None)
+        except asyncio.QueueFull:
+            self.events.put(("error", "Gemini 오디오 턴 종료 신호를 큐에 넣지 못했습니다."))
 
     def _on_out(self, outdata, frames, t, status):
         n = frames * 2
         with self._lock:
             chunk = bytes(self._play[:n]); del self._play[:n]
+        if chunk:
+            self._ignore_mic_until = time.monotonic() + 0.25
         outdata[:len(chunk)] = chunk
         if len(chunk) < n:
             outdata[len(chunk):] = b"\x00" * (n - len(chunk))
@@ -268,10 +317,11 @@ class GeminiLiveBrain:
 
     # ---------- Live API (asyncio 스레드) ----------
     async def _main(self):
-        self._loop = asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
+        self._mic_q = asyncio.Queue(maxsize=200)
         self._model_change = asyncio.Event()
         self._shutdown = asyncio.Event()
-        self._mic_q = asyncio.Queue(maxsize=200)
+        self._loop = loop
         while not self._stopping.is_set():
             try:
                 model = self.model
@@ -318,6 +368,12 @@ class GeminiLiveBrain:
     async def _send(self, session):
         while True:
             chunk = await self._mic_q.get()
+            if self._queue_overflow_reported and (
+                    self._mic_q.qsize() < self._mic_q.maxsize // 2):
+                self._queue_overflow_reported = False
+            if chunk is None:
+                await session.send_realtime_input(audio_stream_end=True)
+                continue
             await session.send_realtime_input(
                 audio=self.types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
@@ -450,10 +506,10 @@ def live_session_config(model, persona: Persona):
          "description": (
              "Move one robot motor. IDs and assignments: "
              f"{motor_assignments}. Position is normalized from 0.0 to 1.0; "
-             "motor 1 increases pupil size as the value rises; motors 2 and 3 "
-             "use 0.5 as the pupil center; motor 6 uses 0.5 as neutral eye "
-             "rotation; motors 7 and 8 use 0.5 as neutral handle position; "
-             "motors 4 and 5 move their covers inward as the value increases; "
+             "motor 1 controls iris size; motors 2 and 3 use 0.5 as the pupil "
+             "X/Y center; motors 4 and 5 use 0.5 as the eye-surround panel "
+             "X/Y center; motor 6 uses 0.5 as neutral central-axis rotation; "
+             "motors 7 and 8 use 0.5 as neutral lower/upper handle position; "
              "and motors 9 and 10 use 0=closed and 1=open."
          ),
          "parameters": {"type": "object", "properties": {

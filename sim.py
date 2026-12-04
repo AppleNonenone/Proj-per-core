@@ -11,6 +11,10 @@ from cad_renderer import CadModel
 W, H = 1240, 760
 PINS = list(PIN_MAP)
 PANEL_X, PANEL_RIGHT = 560, 1200
+MOTOR_SLIDER_X = PANEL_X + 320
+MOTOR_SLIDER_WIDTH = PANEL_RIGHT - PANEL_X - 390
+MOTOR_SLIDER_Y = 590
+MOTOR_ROW_HEIGHT = 16
 
 
 class SimPlatform(Platform):
@@ -25,6 +29,7 @@ class SimPlatform(Platform):
         self.cad_model = CadModel(
             Path(__file__).parent / "assets" / "personality_core_mk_iii.glb")
         self.dragging_model = False
+        self.dragging_motor = None
         self.last_mouse_position = None
         self.font = pygame.font.SysFont("malgungothic,consolas", 14)
         self.small_font = pygame.font.SysFont("malgungothic,consolas", 12)
@@ -144,6 +149,22 @@ class SimPlatform(Platform):
             raise ValueError("Motor position must be between 0.0 and 1.0")
         self.motor_positions[motor_id] = float(position)
 
+    def _motor_slider_at(self, position):
+        x, y = position
+        if not (MOTOR_SLIDER_X - 6 <= x <= MOTOR_SLIDER_X + MOTOR_SLIDER_WIDTH + 6):
+            return None
+        row = (y - MOTOR_SLIDER_Y) // MOTOR_ROW_HEIGHT
+        if row < 0 or row >= len(MOTOR_MODELS):
+            return None
+        return MOTOR_MODELS[row].motor_id
+
+    def _move_motor_slider(self, x):
+        position = max(
+            0.0, min(1.0, (x - MOTOR_SLIDER_X) / MOTOR_SLIDER_WIDTH))
+        motor_id = self.dragging_motor
+        self.set_motor(motor_id, position)
+        return ("motor_position", motor_id, position)
+
     def set_eye(self, openness, color):
         self.col_tgt = color
         for role in ("iris_size", "upper_eyelid", "lower_eyelid"):
@@ -162,13 +183,17 @@ class SimPlatform(Platform):
                 elif e.key == pygame.K_ESCAPE: ev.append("quit")
             elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
                 self.dragging_model = False
+                self.dragging_motor = None
                 self.last_mouse_position = None
-            elif e.type == pygame.MOUSEMOTION and self.dragging_model:
-                if self.last_mouse_position is not None:
-                    dx = e.pos[0] - self.last_mouse_position[0]
-                    dy = e.pos[1] - self.last_mouse_position[1]
-                    self.cad_model.orbit(dx, dy)
-                self.last_mouse_position = e.pos
+            elif e.type == pygame.MOUSEMOTION:
+                if self.dragging_motor is not None:
+                    ev.append(self._move_motor_slider(e.pos[0]))
+                elif self.dragging_model:
+                    if self.last_mouse_position is not None:
+                        dx = e.pos[0] - self.last_mouse_position[0]
+                        dy = e.pos[1] - self.last_mouse_position[1]
+                        self.cad_model.orbit(dx, dy)
+                    self.last_mouse_position = e.pos
             elif e.type == pygame.MOUSEWHEEL:
                 self.cad_model.zoom(e.y)
             elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
@@ -196,6 +221,11 @@ class SimPlatform(Platform):
                     elif PANEL_RIGHT - 42 <= e.pos[0] <= PANEL_RIGHT - 8:
                         change = self._cycle_model(1)
                         if change: ev.append(change)
+                else:
+                    motor_id = self._motor_slider_at(e.pos)
+                    if motor_id is not None:
+                        self.dragging_motor = motor_id
+                        ev.append(self._move_motor_slider(e.pos[0]))
         return ev
 
     def _fit_text(self, text, max_width):
@@ -295,10 +325,12 @@ class SimPlatform(Platform):
             if len(points) > 1:
                 pygame.draw.lines(s, (90, 220, 130), False, points, 2)
 
-        s.blit(self.font.render("Motor targets", True, (200, 200, 210)), (PANEL_X, 565))
-        bar_x, bar_width = PANEL_X + 320, PANEL_RIGHT - PANEL_X - 390
+        s.blit(
+            self.font.render("Motor targets (drag to adjust)", True, (200, 200, 210)),
+            (PANEL_X, 565))
+        bar_x, bar_width = MOTOR_SLIDER_X, MOTOR_SLIDER_WIDTH
         for idx, motor in enumerate(MOTOR_MODELS):
-            y = 590 + idx * 16
+            y = MOTOR_SLIDER_Y + idx * MOTOR_ROW_HEIGHT
             position = self.motor_positions[motor.motor_id]
             label = f"{motor.motor_id:02d}  {motor.description}"
             s.blit(self.small_font.render(label, True, (190, 195, 210)), (PANEL_X, y))
@@ -309,6 +341,9 @@ class SimPlatform(Platform):
                 pygame.draw.rect(
                     s, (100, 175, 230),
                     (bar_x, y + 3, fill_width, 9), border_radius=4)
+            pygame.draw.circle(
+                s, (225, 232, 242),
+                (bar_x + round(bar_width * position), y + 7), 5)
             value = self.small_font.render(f"{position:.2f}", True, (220, 225, 235))
             s.blit(value, (PANEL_RIGHT - 38, y))
         iris_color = tuple(channel / 255.0 for channel in self.col_now)

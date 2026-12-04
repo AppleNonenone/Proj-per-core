@@ -1,7 +1,7 @@
 {
   "agent": {
     "name": "APEX",
-    "model": "gemini-4-live",
+    "model": "gemini-3.8-live",
     "language_code": "en-UK",
     "voice": "Orbit",
     "wake_word": "APEX",

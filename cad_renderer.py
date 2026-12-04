@@ -14,6 +14,28 @@ from OpenGL.GLU import gluPerspective
 from hal import MOTOR_ID_BY_ROLE
 
 
+_UPPER_HANDLE_NODES = {
+    "Quarter Handle Assem UR",
+    "Quarter Handle Assem UL",
+    "Handle Bar with Grip:1",
+}
+_LOWER_HANDLE_NODES = {
+    "Quarter Handle Assem LR",
+    "Quarter Handle Assem LL",
+    "Handle Bar with Grip(Mirror):1",
+}
+# These X-axis hinge centers coincide with the upper/lower bearing lines.
+_UPPER_HANDLE_PIVOT = (0.0, 106.0, 75.4)
+_LOWER_HANDLE_PIVOT = (0.0, -106.0, 75.4)
+_CENTRAL_ROTATION_NODES = {
+    "Eye",
+    "Inner Face Structural Plate",
+    "Eyelids",
+    "Gimbal Assembly",
+}
+_EYE_SURROUND_PANEL_NODE = "=>[0:1:1:67]"
+
+
 _COMPONENTS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
 _DTYPES = {
     5121: np.dtype("u1"),
@@ -68,6 +90,12 @@ class CadModel:
 
         self.gltf, self.binary = document, binary
         self.nodes = document["nodes"]
+        eye_node = next(
+            (node for node in self.nodes if node.get("name") == "Eye"), None)
+        if eye_node is None:
+            raise ValueError(f"3D model has no Eye node: {self.path}")
+        self.eye_pivot = tuple(
+            float(value) for value in _local_matrix(eye_node)[:3, 3])
         self.mesh_batches, self.mesh_bounds = self._load_meshes()
         self.roots = document["scenes"][document.get("scene", 0)]["nodes"]
         self.center, self.radius = self._model_bounds()
@@ -187,28 +215,32 @@ class CadModel:
     def _motor_pose(self, motors):
         upper_lid = motors[MOTOR_ID_BY_ROLE["upper_eyelid"]]
         lower_lid = motors[MOTOR_ID_BY_ROLE["lower_eyelid"]]
-        cover_open = min(
-            motors[MOTOR_ID_BY_ROLE["outer_cover_1"]],
-            motors[MOTOR_ID_BY_ROLE["outer_cover_2"]])
-        requested_x = (motors[MOTOR_ID_BY_ROLE["pupil_x"]] - 0.5) * 16.0
-        requested_y = (motors[MOTOR_ID_BY_ROLE["pupil_y"]] - 0.5) * 16.0
-        requested_yaw = (motors[MOTOR_ID_BY_ROLE["eye_y_rotation"]] - 0.5) * 16.0
+        upper_handle = motors[MOTOR_ID_BY_ROLE["upper_handle"]]
+        lower_handle = motors[MOTOR_ID_BY_ROLE["lower_handle"]]
+        requested_pupil_x = (motors[MOTOR_ID_BY_ROLE["pupil_x"]] - 0.5) * 24.0
+        requested_pupil_y = (motors[MOTOR_ID_BY_ROLE["pupil_y"]] - 0.5) * 24.0
+        requested_panel_x = (motors[MOTOR_ID_BY_ROLE["panel_x"]] - 0.5) * 24.0
+        requested_panel_y = (motors[MOTOR_ID_BY_ROLE["panel_y"]] - 0.5) * 24.0
+        requested_rotation = (
+            motors[MOTOR_ID_BY_ROLE["central_axis_rotation"]] - 0.5) * 24.0
         swept = (
-            math.hypot(requested_x, requested_y)
-            + 72.0 * abs(math.sin(math.radians(requested_yaw))))
-        clearance = 4.0 + 9.0 * min(upper_lid, lower_lid) + 4.0 * cover_open
+            max(
+                math.hypot(requested_pupil_x, requested_pupil_y),
+                math.hypot(requested_panel_x, requested_panel_y))
+            + 72.0 * abs(math.sin(math.radians(requested_rotation))))
+        clearance = 7.0 + 13.0 * min(upper_lid, lower_lid)
         safe_fraction = min(1.0, clearance / swept) if swept else 1.0
         return {
-            "eye_x": requested_x * safe_fraction,
-            "eye_y": requested_y * safe_fraction,
-            "eye_yaw": requested_yaw * safe_fraction,
-            "pupil_radius": 8.0 + 20.0 * motors[MOTOR_ID_BY_ROLE["iris_size"]],
-            "cover_left": -12.0 * motors[MOTOR_ID_BY_ROLE["outer_cover_1"]],
-            "cover_right": 12.0 * motors[MOTOR_ID_BY_ROLE["outer_cover_2"]],
-            "upper_handle": (motors[MOTOR_ID_BY_ROLE["upper_handle"]] - 0.5) * 8.0,
-            "lower_handle": (motors[MOTOR_ID_BY_ROLE["lower_handle"]] - 0.5) * 8.0,
-            "lid_open": min(upper_lid, lower_lid) * 24.0,
-            "lid_skew": (upper_lid - lower_lid) * 4.0,
+            "pupil_x": requested_pupil_x * safe_fraction,
+            "pupil_y": requested_pupil_y * safe_fraction,
+            "panel_x": requested_panel_x * safe_fraction,
+            "panel_y": requested_panel_y * safe_fraction,
+            "central_rotation": requested_rotation * safe_fraction,
+            "pupil_radius": 6.0 + 28.0 * motors[MOTOR_ID_BY_ROLE["iris_size"]],
+            "upper_handle_angle": (0.5 - upper_handle) * 36.0,
+            "lower_handle_angle": (lower_handle - 0.5) * 36.0,
+            "upper_lid_open": upper_lid * 32.0,
+            "lower_lid_open": lower_lid * 16.0,
         }
 
     def _draw_batch(self, batch, color_override=None):
@@ -242,27 +274,51 @@ class CadModel:
                 radius * math.sin(angle))
         GL.glEnd()
 
+    @staticmethod
+    def _draw_lower_eyelid(opening):
+        GL.glPushMatrix()
+        GL.glTranslatef(0.0, -opening, 21.2)
+        GL.glColor4f(0.78, 0.8, 0.84, 1.0)
+        GL.glBegin(GL.GL_TRIANGLE_STRIP)
+        for step in range(49):
+            angle = math.pi + math.pi * step / 48
+            x, y = math.cos(angle), math.sin(angle)
+            GL.glNormal3f(0.0, 0.0, 1.0)
+            GL.glVertex3f(65.0 * x, 65.0 * y, 0.0)
+            GL.glVertex3f(57.0 * x, 57.0 * y, 0.0)
+        GL.glEnd()
+        GL.glPopMatrix()
+
     def _draw_node(self, node_index, pose, iris_color, in_iris=False):
         node = self.nodes[node_index]
         name = node.get("name", "")
         in_iris = in_iris or name == "Iris Assembly v6"
         GL.glPushMatrix()
+        if name in _CENTRAL_ROTATION_NODES:
+            GL.glTranslatef(*self.eye_pivot)
+            GL.glRotatef(pose["central_rotation"], 0.0, 1.0, 0.0)
+            GL.glTranslatef(
+                -self.eye_pivot[0], -self.eye_pivot[1], -self.eye_pivot[2])
+        if name == _EYE_SURROUND_PANEL_NODE:
+            GL.glTranslatef(pose["panel_x"], pose["panel_y"], 0.0)
+        elif name in _UPPER_HANDLE_NODES:
+            pivot = _UPPER_HANDLE_PIVOT
+            angle = pose["upper_handle_angle"]
+            GL.glTranslatef(*pivot)
+            GL.glRotatef(angle, 1.0, 0.0, 0.0)
+            GL.glTranslatef(-pivot[0], -pivot[1], -pivot[2])
+        elif name in _LOWER_HANDLE_NODES:
+            pivot = _LOWER_HANDLE_PIVOT
+            angle = pose["lower_handle_angle"]
+            GL.glTranslatef(*pivot)
+            GL.glRotatef(angle, 1.0, 0.0, 0.0)
+            GL.glTranslatef(-pivot[0], -pivot[1], -pivot[2])
         GL.glMultMatrixf(np.ascontiguousarray(_local_matrix(node).T, dtype=np.float32))
 
         if name == "Eye":
-            GL.glTranslatef(pose["eye_x"], pose["eye_y"], 0.0)
-            GL.glRotatef(pose["eye_yaw"], 0.0, 0.0, 1.0)
-        elif name == "Shell Left":
-            GL.glTranslatef(pose["cover_left"], 0.0, 0.0)
-        elif name == "Shell Right":
-            GL.glTranslatef(pose["cover_right"], 0.0, 0.0)
-        elif name == "Handle Bar with Grip:1":
-            GL.glTranslatef(0.0, 0.0, pose["upper_handle"])
-        elif name == "Handle Bar with Grip(Mirror):1":
-            GL.glTranslatef(0.0, 0.0, pose["lower_handle"])
+            GL.glTranslatef(pose["pupil_x"], pose["pupil_y"], 0.0)
         elif name == "Fused Lid:1":
-            GL.glTranslatef(0.0, -pose["lid_open"], 0.0)
-            GL.glRotatef(pose["lid_skew"], 1.0, 0.0, 0.0)
+            GL.glTranslatef(0.0, -pose["upper_lid_open"], 0.0)
 
         mesh_index = node.get("mesh")
         if mesh_index is not None:
@@ -272,6 +328,8 @@ class CadModel:
                 self._draw_pupil(pose["pupil_radius"])
         for child in node.get("children", []):
             self._draw_node(child, pose, iris_color, in_iris)
+        if name == "Eye":
+            self._draw_lower_eyelid(pose["lower_lid_open"])
         GL.glPopMatrix()
 
     def _draw_overlay(self, surface):

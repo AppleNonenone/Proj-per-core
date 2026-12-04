@@ -18,16 +18,16 @@ class MotorModel:
 
 
 MOTOR_MODELS = (
-    MotorModel(1, "iris_size", "IRIS 동공 크기", 0.5),
+    MotorModel(1, "iris_size", "IRIS SIZE CONTROL", 0.5),
     MotorModel(2, "pupil_x", "동공 X 위치", 0.5),
     MotorModel(3, "pupil_y", "동공 Y 위치", 0.5),
-    MotorModel(4, "outer_cover_1", "외부 커버 연결부 1", 0.0),
-    MotorModel(5, "outer_cover_2", "외부 커버 연결부 2", 0.0),
-    MotorModel(6, "eye_y_rotation", "눈 Y축 회전", 0.5),
-    MotorModel(7, "upper_handle", "코어 위 손잡이", 0.5),
-    MotorModel(8, "lower_handle", "코어 아래 손잡이", 0.5),
-    MotorModel(9, "upper_eyelid", "위 눈꺼풀", 0.0),
-    MotorModel(10, "lower_eyelid", "아래 눈꺼풀", 0.0),
+    MotorModel(4, "panel_x", "눈 주위 패널 X", 0.5),
+    MotorModel(5, "panel_y", "눈 주위 패널 Y", 0.5),
+    MotorModel(6, "central_axis_rotation", "중심축 회전", 0.5),
+    MotorModel(7, "lower_handle", "코어 아래 손잡이", 0.5),
+    MotorModel(8, "upper_handle", "코어 위 손잡이", 0.5),
+    MotorModel(9, "upper_eyelid", "아래 눈꺼풀", 0.0),
+    MotorModel(10, "lower_eyelid", "위 눈꺼풀", 0.0),
 )
 MOTOR_BY_ID = {motor.motor_id: motor for motor in MOTOR_MODELS}
 MOTOR_ID_BY_ROLE = {motor.role: motor.motor_id for motor in MOTOR_MODELS}

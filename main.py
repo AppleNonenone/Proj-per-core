@@ -11,9 +11,13 @@ class Core:
         self.persona = persona
         self.custom = None
         self.motor_overrides = {}
+        self.motion_t = 0.0
+        self._pending_speech_end = False
         self.goto("SLEEP")
 
     def goto(self, s):
+        if s in ("SLEEP", "WAKE"):
+            self._pending_speech_end = False
         self.state, self.t, self.blinked, self.turn_done = s, 0.0, False, False
         self.next_blink = random.uniform(3, 6)
         print("[state]", s)
@@ -28,18 +32,75 @@ class Core:
         for pin, c in zip(("EYE_R", "EYE_G", "EYE_B"), color):
             self.p.write_pin(pin, c / 255)
 
+    def _animate_gaze(self):
+        t = self.motion_t
+        if self.state == "WAKE":
+            ramp = min(1.0, self.t / 0.25)
+            targets = (
+                0.5 + 0.24 * ramp * math.sin(t * 4.0),
+                0.5 + 0.1 * ramp * math.sin(t * 3.0),
+                0.5 + 0.12 * ramp * math.sin(t * 3.5),
+            )
+        elif self.state == "LISTEN":
+            targets = (
+                0.5 + 0.42 * math.sin(t * 0.63) + 0.08 * math.sin(t * 1.7),
+                0.5 + 0.22 * math.sin(t * 0.41 + 1.1),
+                0.5 + 0.16 * math.sin(t * 0.52 - 0.4),
+            )
+        elif self.state == "THINK":
+            targets = (
+                0.5 + 0.5 * math.sin(t * 0.72),
+                0.5 + 0.35 * math.sin(t * 0.48 + 0.7),
+                0.5 + 0.22 * math.sin(t * 0.39),
+            )
+        elif self.state == "SPEAK":
+            targets = (
+                0.5 + 0.24 * math.sin(t * 0.92) + 0.07 * math.sin(t * 1.8),
+                0.5 + 0.13 * math.sin(t * 0.67 + 0.8),
+                0.5 + 0.12 * math.sin(t * 0.74),
+            )
+        else:
+            targets = (0.5, 0.5, 0.5)
+
+        gaze_roles = ("pupil_x", "pupil_y", "central_axis_rotation")
+        gaze_targets = dict(zip(gaze_roles, targets))
+        for role, target in gaze_targets.items():
+            motor_id = MOTOR_ID_BY_ROLE[role]
+            if motor_id not in self.motor_overrides:
+                self.p.set_motor(motor_id, max(0.0, min(1.0, target)))
+        for panel_role, pupil_role in (
+                ("panel_x", "pupil_x"), ("panel_y", "pupil_y")):
+            panel_id = MOTOR_ID_BY_ROLE[panel_role]
+            pupil_id = MOTOR_ID_BY_ROLE[pupil_role]
+            if panel_id not in self.motor_overrides:
+                target = self.motor_overrides.get(
+                    pupil_id, gaze_targets[pupil_role])
+                self.p.set_motor(panel_id, max(0.0, min(1.0, target)))
+
     def handle(self, ev):
         k = ev[0]
         if k == "wake_word" and self.state == "SLEEP":
             print("[wake word]", ev[1])
             self.goto("WAKE")
+            self.p.set_status("호출어 인식됨: 이어서 말씀하세요")
         elif k == "speech_start" and self.state == "LISTEN":
             self.t = 0.0
+            self.p.set_status("음성 입력 감지됨: Gemini로 전송 중")
         elif k == "speech_end" and self.state == "LISTEN":
             self.goto("THINK")
+            self.p.set_status("Gemini 응답 대기 중")
+        elif k == "speech_end" and self.state == "WAKE":
+            self._pending_speech_end = True
+        elif k == "motor_position":
+            motor_id, position = ev[1], ev[2]
+            self.p.set_motor(motor_id, position)
+            self.motor_overrides[motor_id] = position
+            model = MOTOR_BY_ID[motor_id]
+            self.p.set_status(f"수동 조절: {model.description} {position:.2f}")
         elif k == "audio_start":
             print(f"[latency] 마지막 발화 → 첫 응답음: {ev[1]:.2f}s")
             if self.state in ("LISTEN", "THINK"): self.goto("SPEAK")
+            self.p.set_status("Gemini 음성 응답 재생 중")
         elif k == "turn_done":
             self.turn_done = True
         elif k == "text":
@@ -73,6 +134,7 @@ class Core:
             self.p.set_status(ev[1], error=(k == "error"))
 
     def update(self, dt, events):
+        self.motion_t += dt
         self.t += dt
         if "wake" in events and self.state == "SLEEP":
             self.goto("WAKE")
@@ -86,13 +148,19 @@ class Core:
             self.eye(1.0, self.persona.eye_colors["wake"])
             if t > 0.45 and not self.blinked:
                 self.p.blink(); self.blinked = True
-            if t > 0.9: self.goto("LISTEN")
+            if t > 0.9:
+                self.goto("LISTEN")
+                if self._pending_speech_end:
+                    self._pending_speech_end = False
+                    self.goto("THINK")
         elif s == "LISTEN":
             self.eye(1.0, self.custom or self.persona.eye_colors["listen"])
             if t > self.persona.listen_timeout_seconds: self.goto("SLEEP")
         elif s == "THINK":
             self.eye(0.8 + 0.2 * math.sin(t * 8), self.persona.eye_colors["think"])
-            if t > 10: self.goto("LISTEN")
+            if t > 30:
+                self.p.set_status("Gemini 응답 시간 초과: 다시 말씀해 주세요", error=True)
+                self.goto("LISTEN")
         elif s == "SPEAK":
             lv = min(1.0, self.brain.level * 2)
             self.eye(0.75 + 0.25 * lv, self.custom or self.persona.eye_colors["speak"])
@@ -105,6 +173,7 @@ class Core:
         self.p.write_pin("MIC_ON", 1 if s in ("LISTEN", "THINK") else 0)
         self.p.write_pin("AMP_EN", 1 if s == "SPEAK" else 0)
         self.p.write_pin("LCD_BL", 0.0 if s == "SLEEP" else 1.0)
+        self._animate_gaze()
 
 
 if __name__ == "__main__":
@@ -127,6 +196,8 @@ if __name__ == "__main__":
                 else:
                     brain.set_audio_devices(output_device=device_index)
                 plat.set_status(f"{direction} 장치를 변경했습니다.")
+            elif isinstance(event, tuple) and event[0] == "motor_position":
+                core.handle(event)
             elif isinstance(event, tuple) and event[0] == "live_model":
                 brain.set_model(event[1])
                 plat.set_status(f"Live 모델 변경 중: {event[1]}")

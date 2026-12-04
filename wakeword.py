@@ -15,15 +15,36 @@ def contains_wake_word(text, wake_word=WAKE_WORD):
     target = re.findall(r"[a-z]+", wake_word.lower())
     if not target:
         return False
-    if any(words[index:index + len(target)] == target
-           for index in range(len(words) - len(target) + 1)):
-        return True
-    if target == ["apex"]:
-        return "apex" in words or any(
-            words[index:index + 2] == ["a", "pex"]
-            for index in range(len(words) - 1)
-        )
-    return False
+    variants = [target]
+    if target == ["wheatley"]:
+        variants.append(["wheat", "lee"])
+    return any(
+        words[index:index + len(variant)] == variant
+        for variant in variants
+        for index in range(len(words) - len(variant) + 1)
+    )
+
+
+def _wake_word_end(result, wake_word):
+    target = re.findall(r"[a-z]+", wake_word.lower())
+    if not target:
+        return None
+    variants = [target]
+    if target == ["wheatley"]:
+        variants.append(["wheat", "lee"])
+    recognized = result.get("result", []) or []
+    words = [
+        re.findall(r"[a-z]+", token.get("word", "").lower())
+        for token in recognized
+    ]
+    for variant in variants:
+        for index in range(len(words) - len(variant) + 1):
+            if words[index:index + len(variant)] == [[word] for word in variant]:
+                try:
+                    return float(recognized[index + len(variant) - 1]["end"])
+                except (KeyError, TypeError, ValueError):
+                    return None
+    return None
 
 
 class WakeWordDetector:
@@ -51,11 +72,12 @@ class WakeWordDetector:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def submit(self, data):
+    def submit(self, data, captured_at=None):
         if self._closed:
             return
         try:
-            self._audio.put_nowait(data)
+            self._audio.put_nowait((
+                data, time.monotonic() if captured_at is None else captured_at))
         except queue.Full:
             if not self._overflow_reported:
                 self._overflow_reported = True
@@ -75,19 +97,24 @@ class WakeWordDetector:
 
     def _run(self):
         try:
+            segment_start = None
             while True:
-                data = self._audio.get()
-                if data is None:
+                audio = self._audio.get()
+                if audio is None:
                     return
+                data, captured_at = audio
+                if segment_start is None:
+                    segment_start = captured_at
                 if self._recognizer.AcceptWaveform(data):
                     result = json.loads(self._recognizer.Result())
                     text = result.get("text", "")
-                else:
-                    result = json.loads(self._recognizer.PartialResult())
-                    text = result.get("partial", "")
-                now = time.monotonic()
-                if contains_wake_word(text, self.wake_word) and now - self._last_wake > 3:
-                    self._last_wake = now
-                    self._on_wake(text)
+                    now = time.monotonic()
+                    if (contains_wake_word(text, self.wake_word)
+                            and now - self._last_wake > 3):
+                        word_end = _wake_word_end(result, self.wake_word)
+                        if word_end is not None:
+                            self._last_wake = now
+                            self._on_wake(text, segment_start + word_end)
+                    segment_start = None
         except (RuntimeError, ValueError) as e:
             self._on_error(f"{self.wake_word} 감지 실패: {e}")

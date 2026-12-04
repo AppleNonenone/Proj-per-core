@@ -17,26 +17,54 @@ overrides the model in `persona.json`.
 
 ## Motor model
 
-The HAL defines ten logical motor channels in `hal.py`: 1 iris size, 2/3 pupil
-X/Y, 4/5 outer-cover linkages, 6 eye Y-axis rotation, 7/8 upper/lower handles,
-and 9/10 upper/lower eyelids. The Gemini agent can call `set_motor_position`
-with a motor ID and normalized target from `0.0` to `1.0`. Axis motors 2, 3,
-and 6 use `0.5` as center. Eye openness drives the iris and both eyelid
-channels unless the agent explicitly overrides them.
-Motor tool calls require Gemini Live; `FakeBrain` only emits canned responses.
+The HAL defines ten logical motor channels in `hal.py`: 1 iris size, 2 pupil X,
+3 pupil Y, 4 eye-surround panel X, 5 eye-surround panel Y, 6 central-axis
+rotation, 7 lower handle, 8 upper handle, 9 lower eyelid, and 10 upper eyelid. The
+Gemini agent can call `set_motor_position`
+with a motor ID and normalized target from `0.0` to `1.0`. The ten motor
+sliders in the simulator can also be dragged to set positions directly; manual
+slider positions take precedence over automatic gaze and eye-state animation.
+Motors 2–6 use `0.5` as their center or neutral position. Eye openness drives
+the iris and both eyelid channels unless the agent explicitly overrides them.
+Side shell panels remain fixed.
+Motor tool calls require Gemini Live; `FakeBrain` does not generate replies.
+During wake/listen/think/speak, the core adds a smooth, bounded motion on the
+eye X/Y, matching eye-surround panel X/Y, and central rotation channels. An
+explicit agent motor command takes precedence over that automatic motion.
+
+Motors 2/3 move the pupil; motors 4/5 move the separate white eye-surround panel
+on matching X/Y axes. Motor 6 rotates the eye, inner face plate, eyelids, and
+gimbal together around Y, while excluding the eye-surround panel, side shells,
+and handles.
 
 The simulator loads the STEP-derived `assets/personality_core_mk_iii.glb` as
 the 3D assembly. Drag over the model to orbit and use the mouse wheel to zoom.
 Each motor target is shown in the panel and drives its assigned assembly
 component. The CAD file does not define simulator joint constraints, so motion
 axes and travel use conservative clearance limits rather than a full physics
-solver. Eye translation and rotation share a travel envelope that increases as
-the eyelids and covers open. The source CAD has one fused eyelid mesh; the
-simulator keeps that part rigid. The two lid motors must agree to open it;
-their difference adds a small bounded skew, avoiding artificial mesh splits
-and preserving the fused geometry. This is not a full collision solver, and
-the STEP assembly does not contain independent upper/lower lid parts. Iris
-size changes only the pupil aperture, never the eye or iris assembly scale.
+solver. Pupil/panel translation and central rotation share a travel envelope
+that increases as the eyelids open. The display names for motors 9 and 10 are
+swapped as requested, but their existing animation assignments are unchanged:
+motor 9 moves the fused upper-lid shell, and motor 10 moves a separate
+generated lower-lid arc. The
+STEP assembly has no native independent lower-lid part or full collision
+solver. Iris size changes only the pupil aperture, never the eye or iris
+assembly scale.
+
+The expanded simulator travel is: pupil radius 6–34 mm; pupil and eye-surround
+panel X/Y targets ±12 mm, central rotation ±12° before the clearance envelope;
+upper/lower handle assemblies pivot together around their modeled X-axis
+bearing lines through ±18°; upper lid up to 32 mm and lower lid up to 16 mm.
+These are visualization ranges, not calibrated hardware limits.
+
+Wake detection accepts finalized wake-word results, ignores speaker playback
+in half-duplex mode, and removes the wake word itself from audio sent to Gemini.
+Gemini receives audio only after three consecutive microphone blocks exceed
+the default RMS threshold of 250, with a short pre-speech buffer to preserve
+the start of the utterance. The app explicitly ends each detected audio stream
+so Gemini can complete the turn. Set `VAD_THRESHOLD` to tune microphone sensitivity.
+Without an API key (or with `--fake`), `FakeBrain` is silent and does not
+synthesize demo replies.
 
 These are logical channel assignments, not physical GPIO, driver, or servo-angle
 settings. Map and calibrate them in the hardware platform implementation to
