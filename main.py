@@ -1,4 +1,5 @@
 import math, random
+from hal import MOTOR_ID_BY_ROLE
 from sim import SimPlatform      # 하드웨어 단계: from pi_platform import PiPlatform
 from brain import make_brain
 from persona import load_persona
@@ -20,6 +21,9 @@ class Core:
 
     def eye(self, openness, color):
         self.p.set_eye(openness, color)
+        self.p.set_motor(MOTOR_ID_BY_ROLE["iris_size"], openness)
+        self.p.set_motor(MOTOR_ID_BY_ROLE["upper_eyelid"], openness)
+        self.p.set_motor(MOTOR_ID_BY_ROLE["lower_eyelid"], openness)
         for pin, c in zip(("EYE_R", "EYE_G", "EYE_B"), color):
             self.p.write_pin(pin, c / 255)
 

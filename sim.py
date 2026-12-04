@@ -4,7 +4,7 @@ import collections, math
 import pygame
 import sounddevice as sd
 
-from hal import Platform, PIN_MAP
+from hal import MOTOR_BY_ID, MOTOR_MODELS, Platform, PIN_MAP
 
 W, H = 1240, 760
 PINS = list(PIN_MAP)
@@ -21,6 +21,7 @@ class SimPlatform(Platform):
         self.clock = pygame.time.Clock()
         self.cur = {p: 0.0 for p in PINS}
         self.hist = {p: collections.deque(maxlen=600) for p in PINS}
+        self.motor_positions = {motor.motor_id: 0.0 for motor in MOTOR_MODELS}
         self.open_now, self.open_tgt = 0.0, 0.0
         self.col_now = [float(channel) for channel in sleep_color]
         self.col_tgt = tuple(sleep_color)
@@ -123,6 +124,13 @@ class SimPlatform(Platform):
 
     def write_pin(self, name, value):
         self.cur[name] = float(value)
+
+    def set_motor(self, motor_id, position):
+        if motor_id not in MOTOR_BY_ID:
+            raise ValueError(f"Unknown motor ID: {motor_id}")
+        if not math.isfinite(position) or not 0.0 <= position <= 1.0:
+            raise ValueError("Motor position must be between 0.0 and 1.0")
+        self.motor_positions[motor_id] = float(position)
 
     def set_eye(self, openness, color):
         self.open_tgt, self.col_tgt = openness, color
