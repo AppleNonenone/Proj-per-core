@@ -31,6 +31,9 @@ Motor tool calls require Gemini Live; `FakeBrain` does not generate replies.
 During wake/listen/think/speak, the core adds a smooth, bounded motion on the
 eye X/Y, matching eye-surround panel X/Y, and central rotation channels. An
 explicit agent motor command takes precedence over that automatic motion.
+While speaking, the lower and upper handles gesture in opposite directions in
+sync with the speaker output level, then return to neutral; manual handle
+overrides remain in control.
 
 Motors 2/3 move the pupil; motors 4/5 move the separate white eye-surround panel
 on matching X/Y axes. Motor 6 rotates the eye, inner face plate, eyelids, and

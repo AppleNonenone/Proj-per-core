@@ -77,6 +77,16 @@ class Core:
                     pupil_id, gaze_targets[pupil_role])
                 self.p.set_motor(panel_id, max(0.0, min(1.0, target)))
 
+        handle_gesture = 0.0
+        if self.state == "SPEAK":
+            speech_level = min(1.0, max(0.0, self.brain.level * 2.0))
+            handle_gesture = 0.18 * speech_level * math.sin(t * 7.0)
+        handle_targets = (0.5 + handle_gesture, 0.5 - handle_gesture)
+        for role, target in zip(("lower_handle", "upper_handle"), handle_targets):
+            motor_id = MOTOR_ID_BY_ROLE[role]
+            if motor_id not in self.motor_overrides:
+                self.p.set_motor(motor_id, target)
+
     def handle(self, ev):
         k = ev[0]
         if k == "wake_word" and self.state == "SLEEP":
