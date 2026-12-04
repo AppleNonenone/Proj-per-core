@@ -1,5 +1,5 @@
 import math, random
-from hal import MOTOR_ID_BY_ROLE
+from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE
 from sim import SimPlatform      # 하드웨어 단계: from pi_platform import PiPlatform
 from brain import make_brain
 from persona import load_persona
@@ -10,6 +10,7 @@ class Core:
         self.p, self.brain = platform, brain
         self.persona = persona
         self.custom = None
+        self.motor_overrides = {}
         self.goto("SLEEP")
 
     def goto(self, s):
@@ -21,9 +22,9 @@ class Core:
 
     def eye(self, openness, color):
         self.p.set_eye(openness, color)
-        self.p.set_motor(MOTOR_ID_BY_ROLE["iris_size"], openness)
-        self.p.set_motor(MOTOR_ID_BY_ROLE["upper_eyelid"], openness)
-        self.p.set_motor(MOTOR_ID_BY_ROLE["lower_eyelid"], openness)
+        for role in ("iris_size", "upper_eyelid", "lower_eyelid"):
+            motor_id = MOTOR_ID_BY_ROLE[role]
+            self.p.set_motor(motor_id, self.motor_overrides.get(motor_id, openness))
         for pin, c in zip(("EYE_R", "EYE_G", "EYE_B"), color):
             self.p.write_pin(pin, c / 255)
 
@@ -42,12 +43,31 @@ class Core:
         elif k == "turn_done":
             self.turn_done = True
         elif k == "text":
-            print(f"  {'나' if ev[1] == 'user' else '코어'}: {ev[2]}")
+            print(f"  {'나' if ev[1] == 'user' else 'APEX'}: {ev[2]}")
         elif k == "tool":
             print("[tool]", ev[1], ev[2])
             if ev[1] == "set_eye_color":
                 self.custom = self.persona.named_eye_colors.get(
                     str(ev[2].get("color", "")).lower(), self.custom)
+            elif ev[1] == "set_motor_position":
+                motor_id = ev[2].get("motor_id")
+                position = ev[2].get("position")
+                try:
+                    if isinstance(motor_id, bool) or not isinstance(motor_id, int):
+                        raise ValueError("motor_id must be an integer from 1 to 10")
+                    if isinstance(position, bool) or not isinstance(position, (int, float)):
+                        raise ValueError("position must be a number from 0.0 to 1.0")
+                    position = float(position)
+                    self.p.set_motor(motor_id, position)
+                except (TypeError, ValueError, OverflowError) as e:
+                    message = f"모터 명령 오류: {e}"
+                    print("[error]", message)
+                    self.p.set_status(message, error=True)
+                else:
+                    self.motor_overrides[motor_id] = position
+                    model = MOTOR_BY_ID[motor_id]
+                    self.p.set_status(
+                        f"{model.description}: {position:.2f}")
         elif k in ("status", "error"):
             print(f"[{k}]", ev[1])
             self.p.set_status(ev[1], error=(k == "error"))

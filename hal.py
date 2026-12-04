@@ -14,19 +14,20 @@ class MotorModel:
     motor_id: int
     role: str
     description: str
+    default_position: float
 
 
 MOTOR_MODELS = (
-    MotorModel(1, "iris_size", "IRIS pupil size"),
-    MotorModel(2, "pupil_x", "Pupil X position"),
-    MotorModel(3, "pupil_y", "Pupil Y position"),
-    MotorModel(4, "outer_cover_1", "Outer eye cover linkage 1"),
-    MotorModel(5, "outer_cover_2", "Outer eye cover linkage 2"),
-    MotorModel(6, "eye_y_rotation", "Eye Y-axis rotation"),
-    MotorModel(7, "upper_handle", "Core upper handle"),
-    MotorModel(8, "lower_handle", "Core lower handle"),
-    MotorModel(9, "upper_eyelid", "Upper eyelid"),
-    MotorModel(10, "lower_eyelid", "Lower eyelid"),
+    MotorModel(1, "iris_size", "IRIS 동공 크기", 0.5),
+    MotorModel(2, "pupil_x", "동공 X 위치", 0.5),
+    MotorModel(3, "pupil_y", "동공 Y 위치", 0.5),
+    MotorModel(4, "outer_cover_1", "외부 커버 연결부 1", 0.0),
+    MotorModel(5, "outer_cover_2", "외부 커버 연결부 2", 0.0),
+    MotorModel(6, "eye_y_rotation", "눈 Y축 회전", 0.5),
+    MotorModel(7, "upper_handle", "코어 위 손잡이", 0.5),
+    MotorModel(8, "lower_handle", "코어 아래 손잡이", 0.5),
+    MotorModel(9, "upper_eyelid", "위 눈꺼풀", 0.0),
+    MotorModel(10, "lower_eyelid", "아래 눈꺼풀", 0.0),
 )
 MOTOR_BY_ID = {motor.motor_id: motor for motor in MOTOR_MODELS}
 MOTOR_ID_BY_ROLE = {motor.role: motor.motor_id for motor in MOTOR_MODELS}

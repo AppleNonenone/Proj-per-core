@@ -1,5 +1,6 @@
 pygame
 numpy
+PyOpenGL>=3.1.7
 sounddevice
 google-genai
 vosk

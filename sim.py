@@ -1,10 +1,12 @@
-"""pygame simulator: eye animation, GPIO traces, and live audio controls."""
+"""pygame simulator: STEP-based core model, GPIO traces, and live audio controls."""
 import collections, math
+from pathlib import Path
 
 import pygame
 import sounddevice as sd
 
-from hal import MOTOR_BY_ID, MOTOR_MODELS, Platform, PIN_MAP
+from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE, MOTOR_MODELS, Platform, PIN_MAP
+from cad_renderer import CadModel
 
 W, H = 1240, 760
 PINS = list(PIN_MAP)
@@ -14,15 +16,25 @@ PANEL_X, PANEL_RIGHT = 560, 1200
 class SimPlatform(Platform):
     def __init__(self, sleep_color=(40, 50, 90)):
         pygame.init()
-        self.screen = pygame.display.set_mode((W, H))
-        pygame.display.set_caption("Core Simulator  [SPACE]=호출  [ESC]=종료")
+        pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
+        pygame.display.set_mode((W, H), pygame.OPENGL | pygame.DOUBLEBUF)
+        pygame.display.set_caption(
+            "Personality Core Mk III  [drag]=회전  [wheel]=확대/축소  "
+            "[SPACE]=호출  [ESC]=종료")
+        self.screen = pygame.Surface((W, H), pygame.SRCALPHA, 32)
+        self.cad_model = CadModel(
+            Path(__file__).parent / "assets" / "personality_core_mk_iii.glb")
+        self.dragging_model = False
+        self.last_mouse_position = None
         self.font = pygame.font.SysFont("malgungothic,consolas", 14)
         self.small_font = pygame.font.SysFont("malgungothic,consolas", 12)
         self.clock = pygame.time.Clock()
         self.cur = {p: 0.0 for p in PINS}
         self.hist = {p: collections.deque(maxlen=600) for p in PINS}
-        self.motor_positions = {motor.motor_id: 0.0 for motor in MOTOR_MODELS}
-        self.open_now, self.open_tgt = 0.0, 0.0
+        self.motor_positions = {
+            motor.motor_id: motor.default_position for motor in MOTOR_MODELS
+        }
+        self.open_now = 0.0
         self.col_now = [float(channel) for channel in sleep_color]
         self.col_tgt = tuple(sleep_color)
         self.blink_t = None
@@ -133,7 +145,9 @@ class SimPlatform(Platform):
         self.motor_positions[motor_id] = float(position)
 
     def set_eye(self, openness, color):
-        self.open_tgt, self.col_tgt = openness, color
+        self.col_tgt = color
+        for role in ("iris_size", "upper_eyelid", "lower_eyelid"):
+            self.motor_positions[MOTOR_ID_BY_ROLE[role]] = openness
 
     def blink(self):
         self.blink_t = 0.0
@@ -146,8 +160,22 @@ class SimPlatform(Platform):
             elif e.type == pygame.KEYDOWN:
                 if e.key == pygame.K_SPACE: ev.append("wake")
                 elif e.key == pygame.K_ESCAPE: ev.append("quit")
+            elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
+                self.dragging_model = False
+                self.last_mouse_position = None
+            elif e.type == pygame.MOUSEMOTION and self.dragging_model:
+                if self.last_mouse_position is not None:
+                    dx = e.pos[0] - self.last_mouse_position[0]
+                    dy = e.pos[1] - self.last_mouse_position[1]
+                    self.cad_model.orbit(dx, dy)
+                self.last_mouse_position = e.pos
+            elif e.type == pygame.MOUSEWHEEL:
+                self.cad_model.zoom(e.y)
             elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-                if 54 <= e.pos[1] <= 88:
+                if e.pos[0] < PANEL_X:
+                    self.dragging_model = True
+                    self.last_mouse_position = e.pos
+                elif 54 <= e.pos[1] <= 88:
                     if PANEL_RIGHT - 82 <= e.pos[0] <= PANEL_RIGHT - 48:
                         change = self._cycle_device("input", -1)
                         if change: ev.append(("audio_device", *change))
@@ -207,38 +235,39 @@ class SimPlatform(Platform):
         s.blit(self.small_font.render(f"{value * 100:3.0f}%", True, (220, 225, 235)),
                (x + width + 8, y - 2))
 
+    def _motor_position(self, role):
+        return self.motor_positions[MOTOR_ID_BY_ROLE[role]]
+
     def render(self):
         dt = self.clock.tick(60) / 1000
         k = min(1.0, dt * 10)
-        self.open_now += (self.open_tgt - self.open_now) * k
+        eye_open = min(
+            self._motor_position("upper_eyelid"),
+            self._motor_position("lower_eyelid"))
+        self.open_now += (eye_open - self.open_now) * k
         for i in range(3):
             self.col_now[i] += (self.col_tgt[i] - self.col_now[i]) * k
-        eff = self.open_now
+        render_positions = self.motor_positions
         if self.blink_t is not None:
             self.blink_t += dt
             if self.blink_t >= 0.2: self.blink_t = None
-            else: eff *= 1 - math.sin(math.pi * self.blink_t / 0.2)
-        eff = max(eff, 0.03)
-        col = tuple(int(c) for c in self.col_now)
+            else:
+                blink_open = max(
+                    0.03, self.open_now *
+                    (1 - math.sin(math.pi * self.blink_t / 0.2)))
+                render_positions = self.motor_positions.copy()
+                for role in ("upper_eyelid", "lower_eyelid"):
+                    motor_id = MOTOR_ID_BY_ROLE[role]
+                    render_positions[motor_id] = min(
+                        render_positions[motor_id], blink_open)
 
         s = self.screen
-        s.fill((18, 18, 22))
-        cx, cy, radius = 265, 380, 190
-        pygame.draw.circle(s, (34, 34, 40), (cx, cy), radius)
-        pygame.draw.circle(s, (90, 90, 100), (cx, cy), radius, 6)
-        glow = pygame.Surface((W, H), pygame.SRCALPHA)
-        r = 105
-        for i in range(6, 0, -1):
-            alpha = int(34 * eff * (1 - i / 7))
-            rect = pygame.Rect(0, 0, 2 * r + i * 26, 2 * r * eff + i * 26)
-            rect.center = (cx, cy)
-            pygame.draw.ellipse(glow, (*col, alpha), rect)
-        s.blit(glow, (0, 0))
-        iris = pygame.Rect(0, 0, 2 * r, 2 * r * eff); iris.center = (cx, cy)
-        pygame.draw.ellipse(s, col, iris)
-        pupil = pygame.Rect(0, 0, 76, 76 * eff); pupil.center = (cx, cy)
-        pygame.draw.ellipse(s, (8, 8, 10), pupil)
-
+        s.fill((0, 0, 0, 0))
+        pygame.draw.rect(s, (18, 18, 22, 255), (PANEL_X, 0, W - PANEL_X, H))
+        pygame.draw.rect(s, (18, 18, 22, 190), (0, 0, PANEL_X, 42))
+        s.blit(self.small_font.render(
+            "PERSONALITY CORE MK III  |  Drag: rotate  Wheel: zoom",
+            True, (210, 218, 235)), (14, 14))
         s.blit(self.font.render("CORE / LIVE AUDIO", True, (220, 225, 240)), (PANEL_X, 18))
         self._draw_selector("MIC", self.input_devices, self.input_position, 54)
         self._draw_selector("SPEAKER", self.output_devices, self.output_position, 96)
@@ -253,17 +282,37 @@ class SimPlatform(Platform):
         x0, x1 = PANEL_X, PANEL_RIGHT
         for idx, pin in enumerate(PINS):
             self.hist[pin].append(self.cur[pin])
-            y0 = 298 + idx * 72
+            y0 = 296 + idx * 44
             label = f"{pin} ({PIN_MAP[pin]})  {self.cur[pin]:.2f}"
-            s.blit(self.font.render(label, True, (170, 200, 170)), (x0, y0))
-            pygame.draw.line(s, (60, 60, 70), (x0, y0 + 62), (x1, y0 + 62))
+            s.blit(self.small_font.render(label, True, (170, 200, 170)), (x0, y0))
+            pygame.draw.line(s, (60, 60, 70), (x0, y0 + 34), (x1, y0 + 34))
             history = self.hist[pin]
             points = [
                 (x1 - (len(history) - 1 - i) * (x1 - x0) / 600,
-                 y0 + 62 - value * 34)
+                 y0 + 34 - value * 20)
                 for i, value in enumerate(history)
             ]
             if len(points) > 1:
                 pygame.draw.lines(s, (90, 220, 130), False, points, 2)
+
+        s.blit(self.font.render("Motor targets", True, (200, 200, 210)), (PANEL_X, 565))
+        bar_x, bar_width = PANEL_X + 320, PANEL_RIGHT - PANEL_X - 390
+        for idx, motor in enumerate(MOTOR_MODELS):
+            y = 590 + idx * 16
+            position = self.motor_positions[motor.motor_id]
+            label = f"{motor.motor_id:02d}  {motor.description}"
+            s.blit(self.small_font.render(label, True, (190, 195, 210)), (PANEL_X, y))
+            bar_rect = pygame.Rect(bar_x, y + 3, bar_width, 9)
+            pygame.draw.rect(s, (42, 46, 56), bar_rect, border_radius=4)
+            fill_width = int(bar_width * position)
+            if fill_width:
+                pygame.draw.rect(
+                    s, (100, 175, 230),
+                    (bar_x, y + 3, fill_width, 9), border_radius=4)
+            value = self.small_font.render(f"{position:.2f}", True, (220, 225, 235))
+            s.blit(value, (PANEL_RIGHT - 38, y))
+        iris_color = tuple(channel / 255.0 for channel in self.col_now)
+        self.cad_model.render(
+            render_positions, s, (PANEL_X, H), iris_color=iris_color)
         pygame.display.flip()
         return dt

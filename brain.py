@@ -10,6 +10,7 @@ is_playing, level(0~1, 출력 음량), close()
 import asyncio, collections, math, os, queue, random, threading, time
 
 from persona import Persona, save_persona_model
+from hal import MOTOR_MODELS
 
 LIVE_MODEL_CANDIDATES = (
     "gemini-4-live",
@@ -437,17 +438,37 @@ def pick_model(names):
 
 def live_session_config(model, persona: Persona):
     color_names = ", ".join(persona.named_eye_colors)
+    motor_assignments = "; ".join(
+        f"{motor.motor_id}: {motor.description}" for motor in MOTOR_MODELS)
     tools = [{"function_declarations": [
         {"name": "set_eye_color", "description": "Change the robot's eye color.",
          "parameters": {"type": "object", "properties": {"color": {
              "type": "string", "enum": list(persona.named_eye_colors),
              "description": f"One of: {color_names}"}},
              "required": ["color"]}},
+        {"name": "set_motor_position",
+         "description": (
+             "Move one robot motor. IDs and assignments: "
+             f"{motor_assignments}. Position is normalized from 0.0 to 1.0; "
+             "motor 1 increases pupil size as the value rises; motors 2 and 3 "
+             "use 0.5 as the pupil center; motor 6 uses 0.5 as neutral eye "
+             "rotation; motors 7 and 8 use 0.5 as neutral handle position; "
+             "motors 4 and 5 move their covers inward as the value increases; "
+             "and motors 9 and 10 use 0=closed and 1=open."
+         ),
+         "parameters": {"type": "object", "properties": {
+             "motor_id": {"type": "integer", "minimum": 1, "maximum": 10,
+                          "description": "Motor channel ID from 1 to 10."},
+             "position": {"type": "number", "minimum": 0.0, "maximum": 1.0,
+                          "description": "Normalized target position from 0.0 to 1.0."},
+         }, "required": ["motor_id", "position"]}},
     ]}]
     system_instruction = (
         f"You are {persona.name}. {persona.personality_prompt} "
         f"The local wake word '{persona.wake_word}' activated this conversation. "
-        "Treat the user's following speech as addressed to you."
+        "Treat the user's following speech as addressed to you. "
+        "When asked to move the robot's eye or mechanical parts, use "
+        "set_motor_position with the matching motor ID."
     )
     speech_config = {
         "voice_config": {"prebuilt_voice_config": {"voice_name": persona.voice}},
