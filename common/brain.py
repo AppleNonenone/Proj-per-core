@@ -189,6 +189,8 @@ class GeminiLiveBrain:
                         and time.monotonic() - pending < 1.5):
                     source = "device"
                 self._listen_src = self._out_src = source
+                if source == "device":         # 장치 버튼으로 불러도 호출어처럼 효과음을 낸다
+                    self._play_wake_chime(source)
         else:
             self._listen_src = None
             self._in_speech = False
