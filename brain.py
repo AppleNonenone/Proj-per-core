@@ -20,6 +20,7 @@ LIVE_MODEL_CANDIDATES = (
 )
 LIVE_API_VERSION = "v1beta"
 VOICE_START_BLOCKS = 3
+_UNSET_AUDIO_DEVICE = object()
 
 
 def _is_final_turn_complete(server_content):
@@ -33,6 +34,7 @@ def _is_final_turn_complete(server_content):
 class FakeBrain:
     def __init__(self, model, available_models=None):
         self.is_playing, self.level, self.mic_level = False, 0.0, 0.0
+        self.events = queue.Queue()
         self.listening = False
         self.input_device, self.output_device = None, None
         self.model = model
@@ -42,8 +44,14 @@ class FakeBrain:
 
     def start(self): pass
     def close(self): pass
-    def set_audio_devices(self, input_device=None, output_device=None):
-        self.input_device, self.output_device = input_device, output_device
+    def set_audio_devices(
+        self, input_device=_UNSET_AUDIO_DEVICE,
+        output_device=_UNSET_AUDIO_DEVICE,
+    ):
+        if input_device is not _UNSET_AUDIO_DEVICE:
+            self.input_device = input_device
+        if output_device is not _UNSET_AUDIO_DEVICE:
+            self.output_device = output_device
 
     def set_model(self, model):
         if model not in self.available_models:
@@ -55,7 +63,15 @@ class FakeBrain:
         self.is_playing, self.level = False, 0.0
 
     def poll(self, _dt):
-        return []
+        out = []
+        while True:
+            try: out.append(self.events.get_nowait())
+            except queue.Empty: return out
+
+    def send_text(self, text):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("메시지를 입력해 주세요.")
+        self.events.put(("error", "텍스트 대화는 Gemini Live 모드에서 사용할 수 있습니다."))
 
 
 class GeminiLiveBrain:
@@ -94,6 +110,7 @@ class GeminiLiveBrain:
         self._thread = None
         self._ha_url = load_config()
         self._ha_change = None
+        self._pending_text = queue.Queue()
 
     # ---------- 외부 인터페이스 ----------
     @property
@@ -105,6 +122,22 @@ class GeminiLiveBrain:
         if not on:
             self._in_speech = False
             self._voice_streak = 0
+
+    def send_text(self, text):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("메시지를 입력해 주세요.")
+        self._pending_text.put(text.strip())
+        loop = self._loop
+        if loop is not None and self._mic_q is not None:
+            loop.call_soon_threadsafe(self._flush_pending_text)
+
+    def _flush_pending_text(self):
+        while True:
+            try:
+                text = self._pending_text.get_nowait()
+            except queue.Empty:
+                return
+            self._enqueue(("text", text))
 
     def poll(self, dt):
         out = []
@@ -130,12 +163,17 @@ class GeminiLiveBrain:
         self._thread = threading.Thread(target=lambda: asyncio.run(self._main()), daemon=True)
         self._thread.start()
 
-    def set_audio_devices(self, input_device=None, output_device=None):
+    def set_audio_devices(
+        self, input_device=_UNSET_AUDIO_DEVICE,
+        output_device=_UNSET_AUDIO_DEVICE,
+    ):
         changed = False
-        if input_device is not None and input_device != self.input_device:
+        if (input_device is not _UNSET_AUDIO_DEVICE
+                and input_device != self.input_device):
             self.input_device = input_device
             changed = True
-        if output_device is not None and output_device != self.output_device:
+        if (output_device is not _UNSET_AUDIO_DEVICE
+                and output_device != self.output_device):
             self.output_device = output_device
             changed = True
         if changed and self._audio_started:
@@ -339,6 +377,7 @@ class GeminiLiveBrain:
         self._shutdown = asyncio.Event()
         self._ha_change = asyncio.Event()
         self._loop = loop
+        self._flush_pending_text()
         while not self._stopping.is_set():
             ha_client = None
             try:
@@ -423,6 +462,10 @@ class GeminiLiveBrain:
             if chunk is None:
                 await session.send_realtime_input(audio_stream_end=True)
                 continue
+            if isinstance(chunk, tuple) and chunk[0] == "text":
+                await session.send_client_content(
+                    turns=chunk[1], turn_complete=True)
+                continue
             await session.send_realtime_input(
                 audio=self.types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
@@ -454,9 +497,12 @@ class GeminiLiveBrain:
                     for fc in r.tool_call.function_calls:
                         arguments = dict(fc.args or {})
                         tool_name = fc.name
+                        display_name = tool_name
                         if (ha_client is not None
                                 and tool_name in ha_client.tool_aliases):
                             remote_name = ha_client.tool_aliases[tool_name]
+                            display_name = remote_name
+                            self.events.put(("tool", remote_name, arguments))
                             self.events.put((
                                 "ha_status", f"Home Assistant 도구 실행: {remote_name}", False))
                             try:
@@ -475,6 +521,7 @@ class GeminiLiveBrain:
                         else:
                             self.events.put(("tool", tool_name, arguments))
                             response = {"result": "ok"}
+                        self.events.put(("tool_result", display_name, response))
                         resp.append(types.FunctionResponse(
                             name=tool_name, id=fc.id, response=response))
                     await session.send_tool_response(function_responses=resp)

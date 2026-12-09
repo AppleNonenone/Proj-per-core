@@ -75,19 +75,39 @@ match the selected motors, driver, and mechanism.
 
 ## Setup and run
 
-Run `run.bat` to set up and launch the app. On first run it creates `.venv`,
-installs the packages in `requirements.txt`, and downloads and extracts the
-English Vosk wake-word model to `models/vosk-model-small-en-us-0.15`. Python 3
-and an internet connection are required for first-time setup. The
-STEP-to-GLB conversion tool is optional and its CadQuery dependency is listed
-in `requirements-cad.txt`; the simulator uses the bundled GLB directly.
+Run `run.bat` to set up the app, then choose the hardware simulator or Windows
+assistant mode. On first run it creates `.venv`, installs the packages in
+`requirements.txt`, and downloads and extracts the English Vosk wake-word model
+to `models/vosk-model-small-en-us-0.15`. Python 3 and an internet connection are
+required for first-time setup. You can also launch a mode directly with
+`.venv\Scripts\python.exe main.py --mode hardware` or
+`.venv\Scripts\python.exe main.py --mode assistant`; hardware mode remains the
+default when `--mode` is omitted. The simulator uses the bundled GLB directly.
 The environment and downloaded wake-word model are excluded from version
 control.
 
 The Gemini API key is requested only when no key is available in the environment
 or `.env`. A key entered at the prompt is saved to `.env` for later runs.
-The simulator opens separate 3D model and control panel windows. Drag the top
-header area to move either window; closing either window exits the app.
+The simulator shows the 3D model and control panel in one window, with the
+controls on the right. Drag the top header area to move the window; closing it
+exits the app.
+
+## Windows assistant mode
+
+Assistant mode starts minimized to a notification-area icon and keeps running
+when its compact voice window is hidden. Click the tray icon to open the
+bottom-right window; use its minimize button to return to the tray or choose
+**종료** in the tray menu to exit. The window shows a small 2D core-like avatar
+and concise listening, speaking, and task status. Use **설정** at the bottom
+right to select the microphone, speaker, and Gemini Live model. The assistant
+uses voice input only; it has no typed chat or conversation-history panel.
+
+With Gemini Live enabled, the microphone stream stays available for local Vosk
+wake-word recognition while the assistant is idle. After the configured wake
+word is detected, speech is sent to Gemini Live; following replies, voice input
+remains active for `listen_timeout_seconds` before returning to wake-word
+standby. The window and tray status indicate the microphone/wake-word state.
+The `--fake` option disables live audio and replies.
 
 ## Home Assistant MCP
 

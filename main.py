@@ -1,6 +1,5 @@
-import math, random
+import argparse, math, random
 from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE
-from sim import SimPlatform      # 하드웨어 단계: from pi_platform import PiPlatform
 from brain import GeminiLiveBrain, make_brain
 from home_assistant import clear_oauth_credentials, load_config, save_config
 from persona import load_persona
@@ -190,7 +189,9 @@ class Core:
         self._animate_gaze()
 
 
-if __name__ == "__main__":
+def run_hardware_mode():
+    from sim import SimPlatform      # 하드웨어 단계: from pi_platform import PiPlatform
+
     persona = load_persona()
     plat = SimPlatform(persona.eye_colors["sleep"])
     brain = make_brain(persona)
@@ -251,3 +252,22 @@ if __name__ == "__main__":
         core.update(plat.render(), ev)
     brain.close()
     plat.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="APEX 실행 모드")
+    parser.add_argument(
+        "--mode", choices=("hardware", "assistant"), default="hardware",
+        help="hardware: 기존 시뮬레이터, assistant: Windows 트레이 음성 비서",
+    )
+    parser.add_argument("--fake", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.mode == "assistant":
+        from assistant_mode import run_assistant_mode
+        run_assistant_mode()
+    else:
+        run_hardware_mode()
+
+
+if __name__ == "__main__":
+    main()

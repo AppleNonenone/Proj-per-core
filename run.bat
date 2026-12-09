@@ -16,10 +16,10 @@ if not exist ".venv\Scripts\python.exe" (
   if errorlevel 1 goto :failed
 )
 
-if not exist ".venv\.setup_complete_v2" (
+if not exist ".venv\.setup_complete_v3" (
   ".venv\Scripts\python.exe" -m pip install -r requirements.txt
   if errorlevel 1 goto :failed
-  type nul > ".venv\.setup_complete_v2"
+  type nul > ".venv\.setup_complete_v3"
   if errorlevel 1 goto :failed
 )
 
@@ -34,7 +34,16 @@ if not exist "%MODEL_DIR%\conf\model.conf" (
 )
 
 :run_app
-".venv\Scripts\python.exe" main.py
+echo.
+echo Select run mode:
+echo   H - Hardware simulator
+echo   A - Windows assistant (runs in the system tray)
+choice /C HA /N /M "Choose H or A: "
+if errorlevel 2 (
+  ".venv\Scripts\python.exe" main.py --mode assistant
+) else (
+  ".venv\Scripts\python.exe" main.py --mode hardware
+)
 set "APP_EXIT=%ERRORLEVEL%"
 pause
 exit /b %APP_EXIT%

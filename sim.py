@@ -3,7 +3,7 @@ import collections, math
 from pathlib import Path
 
 import pygame
-from pygame._sdl2.video import Renderer, Texture, Window
+from pygame._sdl2.video import Window
 import sounddevice as sd
 
 from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE, MOTOR_MODELS, Platform, PIN_MAP
@@ -23,26 +23,16 @@ class SimPlatform(Platform):
         pygame.init()
         display_info = pygame.display.Info()
         pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
-        pygame.display.set_mode((PANEL_X, H), pygame.OPENGL | pygame.DOUBLEBUF)
+        pygame.display.set_mode((W, H), pygame.OPENGL | pygame.DOUBLEBUF)
         pygame.display.set_caption(
-            "APEX 3D Model  [drag]=회전  [wheel]=확대/축소")
+            "APEX Hardware  |  [drag]=회전/조절  [wheel]=확대/축소")
         self.model_window = Window.from_display_module()
         window_x = max(0, (display_info.current_w - W) // 2)
         window_y = max(0, (display_info.current_h - H) // 2)
         self.model_window.position = (window_x, window_y)
-        self.panel_window = Window(
-            "APEX Control Panel",
-            size=(W - PANEL_X, H),
-            position=(window_x + PANEL_X, window_y),
-        )
-        self.panel_renderer = Renderer(
-            self.panel_window, accelerated=-1, vsync=False)
         self.screen = pygame.Surface((W, H), pygame.SRCALPHA, 32)
-        self.panel_view = self.screen.subsurface(
-            (PANEL_X, 0, W - PANEL_X, H))
         self.model_overlay = pygame.Surface(
-            (PANEL_X, H), pygame.SRCALPHA, 32)
-        self.panel_texture = None
+            (W, H), pygame.SRCALPHA, 32)
         self.cad_model = CadModel(
             Path(__file__).parent / "assets" / "personality_core_mk_iii.glb")
         self.dragging_model = False
@@ -74,9 +64,6 @@ class SimPlatform(Platform):
         self._load_audio_devices()
 
     def close(self):
-        self.panel_texture = None
-        self.panel_renderer = None
-        self.panel_window.destroy()
         pygame.quit()
 
     def _load_audio_devices(self):
@@ -216,10 +203,7 @@ class SimPlatform(Platform):
     def poll_events(self):
         ev = []
         for e in pygame.event.get():
-            window_id = getattr(e, "window", None)
             position = getattr(e, "pos", None)
-            if window_id == self.panel_window.id and position is not None:
-                position = (position[0] + PANEL_X, position[1])
             if e.type in (pygame.QUIT, pygame.WINDOWCLOSE):
                 ev.append("quit")
             elif self.ha_config_open and e.type == pygame.TEXTINPUT:
@@ -237,11 +221,10 @@ class SimPlatform(Platform):
                     ev.append(("ha_oauth_connect", self.ha_fields[0]))
             elif (e.type == pygame.MOUSEBUTTONDOWN and e.button == 1
                   and position is not None and position[1] < 42):
-                if window_id == self.panel_window.id:
-                    self.dragging_window = "panel"
-                elif window_id == self.model_window.id:
-                    self.dragging_window = "model"
-            elif self.ha_config_open and e.type == pygame.MOUSEBUTTONDOWN:
+                self.dragging_window = True
+            elif (self.ha_config_open
+                  and e.type == pygame.MOUSEBUTTONDOWN
+                  and position is not None):
                 if e.button == 1 and 620 <= position[0] <= 890 and 390 <= position[1] <= 436:
                     self.close_ha_config()
                     ev.append(("ha_oauth_connect", self.ha_fields[0]))
@@ -259,24 +242,25 @@ class SimPlatform(Platform):
                 self.dragging_motor = None
                 self.last_mouse_position = None
             elif e.type == pygame.MOUSEMOTION:
-                if self.dragging_window is not None:
-                    window = (self.panel_window if self.dragging_window == "panel"
-                              else self.model_window)
-                    x, y = window.position
+                if self.dragging_window:
+                    x, y = self.model_window.position
                     dx, dy = e.rel
-                    window.position = (x + dx, y + dy)
+                    self.model_window.position = (x + dx, y + dy)
                 elif self.dragging_motor is not None:
-                    ev.append(self._move_motor_slider(position[0]))
-                elif self.dragging_model:
+                    if position is not None:
+                        ev.append(self._move_motor_slider(position[0]))
+                elif self.dragging_model and position is not None:
                     if self.last_mouse_position is not None:
                         dx = position[0] - self.last_mouse_position[0]
                         dy = position[1] - self.last_mouse_position[1]
                         self.cad_model.orbit(dx, dy)
                     self.last_mouse_position = position
             elif e.type == pygame.MOUSEWHEEL:
-                if window_id != self.panel_window.id:
+                wheel_position = position or pygame.mouse.get_pos()
+                if wheel_position[0] < PANEL_X:
                     self.cad_model.zoom(e.y)
-            elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+            elif (e.type == pygame.MOUSEBUTTONDOWN and e.button == 1
+                  and position is not None):
                 if position[0] < PANEL_X:
                     self.dragging_model = True
                     self.last_mouse_position = position
@@ -435,18 +419,11 @@ class SimPlatform(Platform):
         iris_color = tuple(channel / 255.0 for channel in self.col_now)
         if self.ha_config_open:
             self._draw_ha_config()
+        self.model_overlay.blit(s, (0, 0))
         self.cad_model.render(
             render_positions, self.model_overlay, (PANEL_X, H),
             iris_color=iris_color)
         pygame.display.flip()
-        if self.panel_texture is None:
-            self.panel_texture = Texture.from_surface(
-                self.panel_renderer, self.panel_view)
-        else:
-            self.panel_texture.update(self.panel_view)
-        self.panel_renderer.clear()
-        self.panel_texture.draw()
-        self.panel_renderer.present()
         return dt
 
     def _draw_ha_config(self):
