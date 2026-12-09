@@ -86,6 +86,8 @@ control.
 
 The Gemini API key is requested only when no key is available in the environment
 or `.env`. A key entered at the prompt is saved to `.env` for later runs.
+The simulator opens separate 3D model and control panel windows. Drag the top
+header area to move either window; closing either window exits the app.
 
 ## Home Assistant MCP
 

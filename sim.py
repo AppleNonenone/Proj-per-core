@@ -3,6 +3,7 @@ import collections, math
 from pathlib import Path
 
 import pygame
+from pygame._sdl2.video import Renderer, Texture, Window
 import sounddevice as sd
 
 from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE, MOTOR_MODELS, Platform, PIN_MAP
@@ -20,15 +21,32 @@ MOTOR_ROW_HEIGHT = 16
 class SimPlatform(Platform):
     def __init__(self, sleep_color=(40, 50, 90)):
         pygame.init()
+        display_info = pygame.display.Info()
         pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
-        pygame.display.set_mode((W, H), pygame.OPENGL | pygame.DOUBLEBUF)
+        pygame.display.set_mode((PANEL_X, H), pygame.OPENGL | pygame.DOUBLEBUF)
         pygame.display.set_caption(
-            "Personality Core Mk III  [drag]=회전  [wheel]=확대/축소  "
-            "[SPACE]=호출  [ESC]=종료")
+            "APEX 3D Model  [drag]=회전  [wheel]=확대/축소")
+        self.model_window = Window.from_display_module()
+        window_x = max(0, (display_info.current_w - W) // 2)
+        window_y = max(0, (display_info.current_h - H) // 2)
+        self.model_window.position = (window_x, window_y)
+        self.panel_window = Window(
+            "APEX Control Panel",
+            size=(W - PANEL_X, H),
+            position=(window_x + PANEL_X, window_y),
+        )
+        self.panel_renderer = Renderer(
+            self.panel_window, accelerated=-1, vsync=False)
         self.screen = pygame.Surface((W, H), pygame.SRCALPHA, 32)
+        self.panel_view = self.screen.subsurface(
+            (PANEL_X, 0, W - PANEL_X, H))
+        self.model_overlay = pygame.Surface(
+            (PANEL_X, H), pygame.SRCALPHA, 32)
+        self.panel_texture = None
         self.cad_model = CadModel(
             Path(__file__).parent / "assets" / "personality_core_mk_iii.glb")
         self.dragging_model = False
+        self.dragging_window = None
         self.dragging_motor = None
         self.last_mouse_position = None
         self.font = pygame.font.SysFont("malgungothic,consolas", 14)
@@ -54,6 +72,12 @@ class SimPlatform(Platform):
         self.ha_config_open = False
         self.ha_fields = [""]
         self._load_audio_devices()
+
+    def close(self):
+        self.panel_texture = None
+        self.panel_renderer = None
+        self.panel_window.destroy()
+        pygame.quit()
 
     def _load_audio_devices(self):
         try:
@@ -192,7 +216,11 @@ class SimPlatform(Platform):
     def poll_events(self):
         ev = []
         for e in pygame.event.get():
-            if e.type == pygame.QUIT:
+            window_id = getattr(e, "window", None)
+            position = getattr(e, "pos", None)
+            if window_id == self.panel_window.id and position is not None:
+                position = (position[0] + PANEL_X, position[1])
+            if e.type in (pygame.QUIT, pygame.WINDOWCLOSE):
                 ev.append("quit")
             elif self.ha_config_open and e.type == pygame.TEXTINPUT:
                 value = e.text.replace("\r", "").replace("\n", "")
@@ -207,11 +235,17 @@ class SimPlatform(Platform):
                 elif e.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                     self.close_ha_config()
                     ev.append(("ha_oauth_connect", self.ha_fields[0]))
+            elif (e.type == pygame.MOUSEBUTTONDOWN and e.button == 1
+                  and position is not None and position[1] < 42):
+                if window_id == self.panel_window.id:
+                    self.dragging_window = "panel"
+                elif window_id == self.model_window.id:
+                    self.dragging_window = "model"
             elif self.ha_config_open and e.type == pygame.MOUSEBUTTONDOWN:
-                if e.button == 1 and 340 <= e.pos[0] <= 610 and 390 <= e.pos[1] <= 436:
+                if e.button == 1 and 620 <= position[0] <= 890 and 390 <= position[1] <= 436:
                     self.close_ha_config()
                     ev.append(("ha_oauth_connect", self.ha_fields[0]))
-                elif e.button == 1 and 630 <= e.pos[0] <= 900 and 390 <= e.pos[1] <= 436:
+                elif e.button == 1 and 910 <= position[0] <= 1180 and 390 <= position[1] <= 436:
                     self.close_ha_config()
                     ev.append(("ha_oauth_disconnect",))
             elif e.type == pygame.KEYDOWN:
@@ -221,49 +255,57 @@ class SimPlatform(Platform):
                     ev.append(("open_ha_config",))
             elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
                 self.dragging_model = False
+                self.dragging_window = None
                 self.dragging_motor = None
                 self.last_mouse_position = None
             elif e.type == pygame.MOUSEMOTION:
-                if self.dragging_motor is not None:
-                    ev.append(self._move_motor_slider(e.pos[0]))
+                if self.dragging_window is not None:
+                    window = (self.panel_window if self.dragging_window == "panel"
+                              else self.model_window)
+                    x, y = window.position
+                    dx, dy = e.rel
+                    window.position = (x + dx, y + dy)
+                elif self.dragging_motor is not None:
+                    ev.append(self._move_motor_slider(position[0]))
                 elif self.dragging_model:
                     if self.last_mouse_position is not None:
-                        dx = e.pos[0] - self.last_mouse_position[0]
-                        dy = e.pos[1] - self.last_mouse_position[1]
+                        dx = position[0] - self.last_mouse_position[0]
+                        dy = position[1] - self.last_mouse_position[1]
                         self.cad_model.orbit(dx, dy)
-                    self.last_mouse_position = e.pos
+                    self.last_mouse_position = position
             elif e.type == pygame.MOUSEWHEEL:
-                self.cad_model.zoom(e.y)
+                if window_id != self.panel_window.id:
+                    self.cad_model.zoom(e.y)
             elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-                if e.pos[0] < PANEL_X:
+                if position[0] < PANEL_X:
                     self.dragging_model = True
-                    self.last_mouse_position = e.pos
-                elif 54 <= e.pos[1] <= 88:
-                    if PANEL_RIGHT - 82 <= e.pos[0] <= PANEL_RIGHT - 48:
+                    self.last_mouse_position = position
+                elif 54 <= position[1] <= 88:
+                    if PANEL_RIGHT - 82 <= position[0] <= PANEL_RIGHT - 48:
                         change = self._cycle_device("input", -1)
                         if change: ev.append(("audio_device", *change))
-                    elif PANEL_RIGHT - 42 <= e.pos[0] <= PANEL_RIGHT - 8:
+                    elif PANEL_RIGHT - 42 <= position[0] <= PANEL_RIGHT - 8:
                         change = self._cycle_device("input", 1)
                         if change: ev.append(("audio_device", *change))
-                elif 96 <= e.pos[1] <= 130:
-                    if PANEL_RIGHT - 82 <= e.pos[0] <= PANEL_RIGHT - 48:
+                elif 96 <= position[1] <= 130:
+                    if PANEL_RIGHT - 82 <= position[0] <= PANEL_RIGHT - 48:
                         change = self._cycle_device("output", -1)
                         if change: ev.append(("audio_device", *change))
-                    elif PANEL_RIGHT - 42 <= e.pos[0] <= PANEL_RIGHT - 8:
+                    elif PANEL_RIGHT - 42 <= position[0] <= PANEL_RIGHT - 8:
                         change = self._cycle_device("output", 1)
                         if change: ev.append(("audio_device", *change))
-                elif 138 <= e.pos[1] <= 172:
-                    if PANEL_RIGHT - 82 <= e.pos[0] <= PANEL_RIGHT - 48:
+                elif 138 <= position[1] <= 172:
+                    if PANEL_RIGHT - 82 <= position[0] <= PANEL_RIGHT - 48:
                         change = self._cycle_model(-1)
                         if change: ev.append(change)
-                    elif PANEL_RIGHT - 42 <= e.pos[0] <= PANEL_RIGHT - 8:
+                    elif PANEL_RIGHT - 42 <= position[0] <= PANEL_RIGHT - 8:
                         change = self._cycle_model(1)
                         if change: ev.append(change)
                 else:
-                    motor_id = self._motor_slider_at(e.pos)
+                    motor_id = self._motor_slider_at(position)
                     if motor_id is not None:
                         self.dragging_motor = motor_id
-                        ev.append(self._move_motor_slider(e.pos[0]))
+                        ev.append(self._move_motor_slider(position[0]))
         return ev
 
     def _fit_text(self, text, max_width):
@@ -332,9 +374,11 @@ class SimPlatform(Platform):
         s = self.screen
         s.fill((0, 0, 0, 0))
         pygame.draw.rect(s, (18, 18, 22, 255), (PANEL_X, 0, W - PANEL_X, H))
-        pygame.draw.rect(s, (18, 18, 22, 190), (0, 0, PANEL_X, 42))
-        s.blit(self.small_font.render(
-            "PERSONALITY CORE MK III  |  Drag: rotate  Wheel: zoom",
+        self.model_overlay.fill((0, 0, 0, 0))
+        pygame.draw.rect(
+            self.model_overlay, (18, 18, 22, 190), (0, 0, PANEL_X, 42))
+        self.model_overlay.blit(self.small_font.render(
+            "PERSONALITY CORE MK III  |  Top bar: move  Drag: rotate  Wheel: zoom",
             True, (210, 218, 235)), (14, 14))
         s.blit(self.font.render("CORE / LIVE AUDIO", True, (220, 225, 240)), (PANEL_X, 18))
         self._draw_selector("MIC", self.input_devices, self.input_position, 54)
@@ -392,8 +436,17 @@ class SimPlatform(Platform):
         if self.ha_config_open:
             self._draw_ha_config()
         self.cad_model.render(
-            render_positions, s, (PANEL_X, H), iris_color=iris_color)
+            render_positions, self.model_overlay, (PANEL_X, H),
+            iris_color=iris_color)
         pygame.display.flip()
+        if self.panel_texture is None:
+            self.panel_texture = Texture.from_surface(
+                self.panel_renderer, self.panel_view)
+        else:
+            self.panel_texture.update(self.panel_view)
+        self.panel_renderer.clear()
+        self.panel_texture.draw()
+        self.panel_renderer.present()
         return dt
 
     def _draw_ha_config(self):
@@ -401,27 +454,27 @@ class SimPlatform(Platform):
         overlay = pygame.Surface((W, H), pygame.SRCALPHA)
         overlay.fill((0, 0, 0, 205))
         s.blit(overlay, (0, 0))
-        panel = pygame.Rect(300, 190, 640, 380)
+        panel = pygame.Rect(580, 190, 640, 380)
         pygame.draw.rect(s, (28, 31, 40), panel, border_radius=12)
         pygame.draw.rect(s, (90, 105, 130), panel, width=2, border_radius=12)
         s.blit(self.font.render("Home Assistant OAuth 연결", True, (235, 240, 250)),
-               (340, 220))
+               (620, 220))
         s.blit(self.small_font.render(
             "먼저 HA /config/www에 OAuth 메타데이터 파일을 설치하세요 (README 참고).",
-            True, (185, 195, 210)), (340, 252))
+            True, (185, 195, 210)), (620, 252))
         s.blit(self.small_font.render(
             "Device Control URL 사용. 서버 주소는 /api/mcp/assist로 보정됩니다.",
-            True, (185, 195, 210)), (340, 270))
+            True, (185, 195, 210)), (620, 270))
         s.blit(self.small_font.render("MCP 서버 URL", True, (195, 205, 220)),
-               (340, 294))
-        field = pygame.Rect(340, 314, 560, 46)
+               (620, 294))
+        field = pygame.Rect(620, 314, 560, 46)
         pygame.draw.rect(s, (17, 19, 25), field, border_radius=5)
         pygame.draw.rect(s, (115, 175, 235), field, width=2, border_radius=5)
         text = self._fit_text(self.ha_fields[0], field.width - 22)
         s.blit(self.small_font.render(text, True, (225, 230, 240)),
                (field.x + 10, field.y + 15))
-        login_button = pygame.Rect(340, 390, 270, 46)
-        logout_button = pygame.Rect(630, 390, 270, 46)
+        login_button = pygame.Rect(620, 390, 270, 46)
+        logout_button = pygame.Rect(910, 390, 270, 46)
         pygame.draw.rect(s, (54, 95, 135), login_button, border_radius=6)
         pygame.draw.rect(s, (75, 65, 70), logout_button, border_radius=6)
         s.blit(self.font.render("OAuth 로그인", True, (245, 248, 255)),
@@ -430,4 +483,4 @@ class SimPlatform(Platform):
                (logout_button.x + 100, logout_button.y + 14))
         s.blit(self.small_font.render(
             "로그인 승인 후 이 앱으로 돌아오세요.  ENTER: 로그인  ESC: 닫기",
-            True, (175, 185, 200)), (380, 472))
+            True, (175, 185, 200)), (660, 472))

@@ -250,3 +250,4 @@ if __name__ == "__main__":
         plat.set_audio_levels(brain.mic_level, brain.level)
         core.update(plat.render(), ev)
     brain.close()
+    plat.close()
