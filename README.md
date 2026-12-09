@@ -106,11 +106,14 @@ These are visualization ranges, not calibrated hardware limits.
 
 ## M5Stack Atom EchoS3R as microphone and speaker
 
-An **Atom EchoS3R** (M5 now sells it as *Atom VoiceS3R*) can be the microphone and speaker
+An **Atom EchoS3R** (M5 now sells it as *Atom VoiceS3R*) can be a second microphone and speaker
 of APEX over Wi-Fi. The PC still does wake-word detection and talks to Gemini; the device
 streams its microphone to the PC and plays the reply. It works in both the simulator and the
-assistant mode, and the PC's own microphone and speaker are used again whenever the device
-is disconnected.
+assistant mode. The PC's own microphone and the speaker selected in the UI keep working while
+the device is connected: whichever one hears the wake word first (or whose button/SPACE key wakes
+it) owns that conversation, so the device's microphone is answered on the device speaker and the
+PC microphone on the PC speaker. There is one Gemini session, so only one of them talks at a
+time; the other microphone is ignored until the conversation returns to sleep.
 
 1. On the PC, choose a secret and put it in `.env`: `APEX_DEVICE_TOKEN=<random text>`.
    The device server listens on port `8766` (`APEX_DEVICE_PORT` to change it) **only when a

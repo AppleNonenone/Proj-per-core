@@ -358,7 +358,9 @@ class AssistantApp:
         elif kind == "text":
             speaker, message = event[1], event[2]
             if speaker == "user":
-                self._append_message("나", message, "user")
+                device = event[3] if len(event) > 3 and event[3] else ""
+                self._append_message(
+                    f"나 ({device})" if device else "나", message, "user")
             else:
                 self._append_message(self.persona.name, message, "assistant")
         elif kind == "tool":

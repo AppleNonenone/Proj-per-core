@@ -5,7 +5,8 @@
 인터페이스(둘 다 동일): start(), set_listening(bool), poll(dt)->이벤트 리스트,
 is_playing, level(0~1, 출력 음량), close()
 이벤트: ("speech_start",) ("speech_end",) ("speech_cancel",) ("audio_start", 지연초) ("turn_done",)
-        ("text", "user"|"core", str) ("tool", name, args) ("status"|"error", str)
+        ("text", "user", str, 기기이름 "PC"|"Echo") ("text", "core", str)
+        ("tool", name, args) ("status"|"error", str)
 """
 import asyncio, collections, os, queue, threading, time
 
@@ -22,9 +23,27 @@ LIVE_MODEL_CANDIDATES = (
 LIVE_API_VERSION = "v1beta"
 VOICE_START_BLOCKS = 3
 MIN_SPEECH_BLOCKS = 8        # 이보다 짧은 소리(약 0.26초)는 잡음/잔향으로 보고 무시
-PLAYBACK_MUTE_SECONDS = 0.6  # 스피커 출력 직후 마이크 무시 시간 (에코/잔향 방지)
+PLAYBACK_MUTE_SECONDS = 1.2  # 스피커 출력 직후 마이크 무시 시간 (에코/잔향 방지)
+POST_SPEECH_QUIET_SECONDS = 1.0  # 내 발화가 끝난 직후 마이크 무시 시간 (잔소리가 새 발화로 잡혀 THINK로 가는 것 방지)
 HA_TOOL_TIMEOUT = 20  # Home Assistant 도구 호출 최대 대기(초)
 _UNSET_AUDIO_DEVICE = object()
+SOURCE_LABELS = {"pc": "PC", "device": "Echo"}     # 요청을 보낸 기기 (UI의 "나 (기기)" 표시용)
+
+
+def _make_chime(np, rate):
+    """호출어 인식 효과음 '따당': 짧은 두 음(미 -> 시, 이전보다 한 옥타브 낮은 음)을 이어 붙인 16-bit 모노 PCM."""
+    def note(freq, seconds, start, total):
+        t = np.arange(int(total * rate)) / rate
+        local = np.clip(t - start, 0, None)
+        env = (t >= start) * np.minimum(1.0, local / 0.006) * np.exp(-local / (seconds / 3))
+        return env * (np.sin(2 * np.pi * freq * t) + 0.2 * np.sin(4 * np.pi * freq * t))
+
+    total = 0.38
+    wave = note(329.6, 0.12, 0.0, total) + note(493.9, 0.26, 0.11, total)
+    fade = int(0.03 * rate)
+    wave[-fade:] *= np.linspace(1.0, 0.0, fade)       # 끝이 잘려 '딱' 소리가 나지 않게
+    wave = wave / max(1e-9, np.max(np.abs(wave))) * 0.3
+    return (wave * 32767).astype(np.int16).tobytes()
 
 
 def _is_final_turn_complete(server_content):
@@ -98,17 +117,30 @@ class GeminiLiveBrain:
         self.vad_thr = float(os.getenv("VAD_THRESHOLD", "250"))      # 마이크 감도
         self.half_duplex = os.getenv("HEADPHONES") != "1"            # 스피커 에코 방지
         self._listening = False
+        # 입력 소스("pc" 또는 "device"): 먼저 호출된 쪽이 그 대화의 마이크와 스피커를 가진다.
+        self._listen_src = None          # 지금 듣고 있는 소스 (잠든 동안 None)
+        self._out_src = "pc"             # 응답을 재생할 소스 (재생이 끝날 때까지 유지)
+        self._pending_src = None         # 장치 버튼 클릭이 UI의 set_listening(True)로 이어질 때 쓰는 표시
         self._play, self._lock = bytearray(), threading.Lock()
+        self._chime = bytearray()
+        try:        # Echo 스피커로 보내는 소리 크기 (0.0~1.0, 기본 1.0)
+            self._device_gain = min(1.0, max(0.0, float(
+                read_env("APEX_DEVICE_VOLUME") or 1.0)))
+        except ValueError:
+            self._device_gain = 1.0
+        self._chime_pcm = _make_chime(self.np, self.OUT_RATE)
         self._loop, self._mic_q = None, None
         self._in_speech, self._last_voice, self._turn_audio = False, 0.0, False
         self._voice_streak = 0
         self._voiced_blocks = 0
-        self._ignore_mic_until = 0.0
+        self._ignore_until = {"pc": 0.0, "device": 0.0}
+        self._quiet_until = 0.0
         self.level, self.mic_level = 0.0, 0.0
         self.input_device, self.output_device = None, None
         self._audio_started = False
-        self._wake_detector = None
-        self._pre_roll = collections.deque(maxlen=64)
+        self._wake_detectors = {}
+        self._pre_roll = {
+            source: collections.deque(maxlen=64) for source in ("pc", "device")}
         self._pre_roll_lock = threading.Lock()
         self._queue_overflow_reported = False
         self._model_change, self._shutdown = None, None
@@ -132,9 +164,26 @@ class GeminiLiveBrain:
         return len(self._play) > 0 or (
             self._device_connected and time.monotonic() < self._device_tail_until)
 
+    def _playing_on(self, source):
+        """해당 소스의 스피커로 지금 응답이 재생 중인가 (반이중 에코 방지용)."""
+        if source != self._out_src:
+            return False
+        if source == "device":
+            return len(self._play) > 0 or time.monotonic() < self._device_tail_until
+        return len(self._play) > 0
+
     def set_listening(self, on):
         self._listening = on
-        if not on:
+        if on:
+            if self._listen_src is None:       # 호출어가 아닌 경로(SPACE, 장치 버튼)로 깨운 경우
+                source = "pc"
+                pending, self._pending_src = self._pending_src, None
+                if (pending is not None and self._device_connected
+                        and time.monotonic() - pending < 1.5):
+                    source = "device"
+                self._listen_src = self._out_src = source
+        else:
+            self._listen_src = None
             self._in_speech = False
             self._voice_streak = 0
 
@@ -167,14 +216,23 @@ class GeminiLiveBrain:
             MODELS_DIR, "vosk-model-small-ko-0.22")
         try:
             from common.wakeword import WakeWordDetector
-            self._wake_detector = WakeWordDetector(
-                model_path, self._on_wake_word,
-                lambda message: self.events.put(("error", message)),
-                wake_word=self.persona.wake_word,
-                korean_model_path=korean_model_path,
-                korean_name=self.persona.korean_name)
+
+            def make_detector(source):
+                # 소스마다 인식기가 따로 있어야 두 마이크 음성이 한 인식기에서 섞이지 않는다.
+                return WakeWordDetector(
+                    model_path,
+                    lambda *args, _s=source, **kwargs: self._on_wake_word(
+                        *args, source=_s, **kwargs),
+                    lambda message: self.events.put(("error", message)),
+                    wake_word=self.persona.wake_word,
+                    korean_model_path=korean_model_path,
+                    korean_name=self.persona.korean_name)
+
+            self._wake_detectors["pc"] = make_detector("pc")
+            if read_env("APEX_DEVICE_TOKEN"):
+                self._wake_detectors["device"] = make_detector("device")
             names = self.persona.wake_word
-            if self._wake_detector.korean_enabled:
+            if self._wake_detectors["pc"].korean_enabled:
                 names += f" / {self.persona.korean_name}"
             self.events.put(("status", f"로컬 웨이크워드 감지 준비됨: {names}"))
         except (ImportError, FileNotFoundError, RuntimeError) as e:
@@ -224,8 +282,6 @@ class GeminiLiveBrain:
 
     def _open_audio_streams(self):
         self.close_audio_streams()
-        if self._device_connected:      # 장치가 연결된 동안은 PC 마이크/스피커를 쓰지 않는다
-            return
         input_stream = output_stream = None
         try:
             input_stream = self.sd.RawInputStream(
@@ -268,8 +324,8 @@ class GeminiLiveBrain:
             self._thread.join(timeout=3)
         self._audio_started = False
         self.close_audio_streams()
-        if self._wake_detector is not None:
-            self._wake_detector.close()
+        for detector in self._wake_detectors.values():
+            detector.close()
         self.client.close()
 
     # ---------- M5 장치 (asyncio 스레드) ----------
@@ -300,30 +356,39 @@ class GeminiLiveBrain:
         while len(self._device_buf) >= step:
             frame = bytes(self._device_buf[:step])
             del self._device_buf[:step]
-            self._on_mic(frame, self.BLOCK, None, None)
+            self._handle_mic("device", frame, self.BLOCK)
 
     def _device_on_button(self, action):
-        if action == "hold":           # 길게 누르기: 재생 중단
-            with self._lock:
-                self._play.clear()
+        if action == "hold":           # 길게 누르기: 장치로 재생 중인 응답 중단
+            if self._out_src == "device":
+                with self._lock:
+                    self._play.clear()
             self._device_flush = True
+        else:
+            self._pending_src = time.monotonic()    # 이어지는 set_listening(True)는 장치 쪽
         self.events.put(("button", action))
 
     def _device_on_connection(self, connected, name):
         self._device_connected = connected
         self._device_buf.clear()
+        with self._pre_roll_lock:
+            self._pre_roll["device"].clear()
         if connected:
-            self.close_audio_streams()
-            self.events.put(("status", f"M5 장치 연결됨: {name} (마이크/스피커로 사용)"))
+            self.events.put((
+                "status",
+                f"M5 장치 연결됨: {name} (장치를 부르면 장치 스피커로, "
+                "PC를 부르면 PC 스피커로 응답)"))
             if self._device_state:
                 asyncio.ensure_future(self._device.send_json(self._device_state))
         else:
-            with self._lock:
-                self._play.clear()
+            if self._out_src == "device":
+                with self._lock:
+                    self._play.clear()
+                self._out_src = "pc"
+            if self._listen_src == "device":    # 대화 중 장치가 끊기면 PC 마이크로 이어간다
+                self._listen_src = "pc"
             self.level = 0.0
-            self.events.put(("status", "M5 장치 연결 끊김 - PC 마이크/스피커로 복귀"))
-            if self._audio_started and not self._stopping.is_set():
-                self._open_audio_streams()
+            self.events.put(("status", "M5 장치 연결 끊김 - PC 마이크/스피커만 사용"))
 
     async def _device_pump(self):
         """Gemini 음성을 장치로 실시간 속도에 맞춰 보낸다 (장치 버퍼 오버플로 방지)."""
@@ -334,8 +399,11 @@ class GeminiLiveBrain:
             now = time.monotonic()
             due = min(due + (now - last) * self.OUT_RATE * 2, burst_cap)
             last = now
-            if not self._device_connected:
+            if not self._device_connected or self._out_src != "device":
                 due = 0.0
+                if self._device_flush and self._device_connected:
+                    self._device_flush = False
+                    await self._device.send_json({"type": "flush"})
                 continue
             if self._device_flush:
                 self._device_flush = False
@@ -350,9 +418,9 @@ class GeminiLiveBrain:
                 continue
             due -= len(chunk)
             self._device_tail_until = now + 0.4
-            self._ignore_mic_until = now + PLAYBACK_MUTE_SECONDS
+            self._ignore_until["device"] = now + PLAYBACK_MUTE_SECONDS
             self.level = min(1.0, self._rms(chunk) / 8000)
-            await self._device.send_audio(chunk)
+            await self._device.send_audio(self._scale_for_device(chunk))
 
     def set_device_state(self, state, rgb=None, text=""):
         """UI 상태(sleep/wake/listen/think/speak/error)를 장치에 알린다 (화면이 있는 장치용)."""
@@ -373,27 +441,36 @@ class GeminiLiveBrain:
         return float(self.np.sqrt(self.np.mean(samples ** 2))) if samples.size else 0.0
 
     def _on_mic(self, indata, frames, t, status):
+        self._handle_mic("pc", indata, frames)
+
+    def _handle_mic(self, source, indata, frames):
+        """PC 마이크("pc")와 장치 마이크("device")의 입력을 공통으로 처리한다."""
         data = bytes(indata)
         now = time.monotonic()
         captured_at = now - frames / self.IN_RATE
         rms = self._rms(data)
-        self.mic_level = min(1.0, rms / 8000)
+        active = (self._listen_src or "pc") if self._listening else None
+        if source == (active or "pc"):
+            self.mic_level = min(1.0, rms / 8000)
+        if active is not None and active != source:
+            return      # 다른 소스와 대화 중이면 이 마이크는 무시한다 (Gemini 세션은 하나)
         if self.half_duplex and (
-                self.is_playing or now < self._ignore_mic_until):
+                self._playing_on(source) or now < self._ignore_until[source]):
             self._in_speech = False
             self._voice_streak = 0
             with self._pre_roll_lock:
-                self._pre_roll.clear()
+                self._pre_roll[source].clear()
             return
         with self._pre_roll_lock:
-            self._pre_roll.append((captured_at, data))
+            self._pre_roll[source].append((captured_at, data))
         if not self._listening:
-            if self._wake_detector is not None:
-                self._wake_detector.submit(data, captured_at)
+            detector = self._wake_detectors.get(source)
+            if detector is not None:
+                detector.submit(data, captured_at)
             self._in_speech = False
             self._voice_streak = 0
             return
-        if self._loop is None:
+        if self._loop is None or now < self._quiet_until:
             self._in_speech = False
             self._voice_streak = 0
             return
@@ -410,7 +487,7 @@ class GeminiLiveBrain:
                     self._voiced_blocks = VOICE_START_BLOCKS
                     self.events.put(("speech_start",))
                     with self._pre_roll_lock:
-                        recent_audio = list(self._pre_roll)[-6:]
+                        recent_audio = list(self._pre_roll[source])[-6:]
                     for _, buffered_chunk in recent_audio:
                         self._loop.call_soon_threadsafe(
                             self._enqueue, buffered_chunk)
@@ -424,18 +501,19 @@ class GeminiLiveBrain:
                     self.events.put(("speech_cancel",))
                 else:
                     self.events.put(("speech_end",))
+                    self._quiet_until = now + POST_SPEECH_QUIET_SECONDS
                     self._loop.call_soon_threadsafe(self._enqueue_audio_end)
         else:
             self._voice_streak = 0
 
     def _on_wake_word(self, phrase, wake_ended_at=None, wake_started_at=None,
-                      language="en"):
+                      language="en", source="pc"):
         loop = self._loop
         if loop is None or self._listening:
             return
         with self._pre_roll_lock:
-            buffered_audio = list(self._pre_roll)
-            self._pre_roll.clear()
+            buffered_audio = list(self._pre_roll[source])
+            self._pre_roll[source].clear()
         wake_ended_at = time.monotonic() if wake_ended_at is None else wake_ended_at
         # 영어 호출어(APEX)는 Gemini 로 보내지 않고 잘라낸다. 한국어 이름(춘식)은
         # Gemini 가 듣고 한국어로 전환하도록 호출어 자체도 함께 보낸다.
@@ -461,7 +539,10 @@ class GeminiLiveBrain:
                     len(chunk) / (2 * self.IN_RATE))
             else:
                 voiced_streak = 0
+        self._listen_src = self._out_src = source
         self._listening = True
+        self._quiet_until = 0.0
+        self._play_wake_chime(source)
         self._in_speech = has_followup_speech
         self._voiced_blocks = MIN_SPEECH_BLOCKS if has_followup_speech else 0
         self._voice_streak = 0
@@ -487,18 +568,56 @@ class GeminiLiveBrain:
 
     def _on_out(self, outdata, frames, t, status):
         n = frames * 2
+        if self._out_src == "device":       # 이 응답은 장치 스피커로 간다 (_device_pump)
+            outdata[:n] = b"\x00" * n
+            return
         with self._lock:
             chunk = bytes(self._play[:n]); del self._play[:n]
+            chime = bytes(self._chime[:n]); del self._chime[:n]
         if chunk:
-            self._ignore_mic_until = time.monotonic() + PLAYBACK_MUTE_SECONDS
-        outdata[:len(chunk)] = chunk
-        if len(chunk) < n:
-            outdata[len(chunk):] = b"\x00" * (n - len(chunk))
+            self._ignore_until["pc"] = time.monotonic() + PLAYBACK_MUTE_SECONDS
         if chunk:
             a = self.np.frombuffer(chunk, dtype=self.np.int16).astype(self.np.float32)
             self.level = min(1.0, float(self.np.sqrt(self.np.mean(a ** 2))) / 8000)
         else:
             self.level = 0.0
+        if chime:      # 호출 효과음은 응답 음성 위에 섞어서 재생한다
+            np = self.np
+            mixed = (np.frombuffer(chunk.ljust(n, b"\x00"), dtype=np.int16).astype(np.int32)
+                     + np.frombuffer(chime.ljust(n, b"\x00"), dtype=np.int16).astype(np.int32))
+            chunk = np.clip(mixed, -32768, 32767).astype(np.int16).tobytes()
+        outdata[:len(chunk)] = chunk
+        if len(chunk) < n:
+            outdata[len(chunk):] = b"\x00" * (n - len(chunk))
+
+    def _scale_for_device(self, pcm):
+        """Echo로 보내는 16-bit PCM의 크기를 APEX_DEVICE_VOLUME 만큼 줄인다."""
+        if self._device_gain >= 1.0 or not pcm:
+            return pcm
+        samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32)
+        return (samples * self._device_gain).astype(self.np.int16).tobytes()
+
+    def _play_wake_chime(self, source):
+        """호출어를 인식하면 '따당' 소리를 해당 소스의 스피커로 낸다."""
+        pcm = self._chime_pcm
+        seconds = len(pcm) / (2 * self.OUT_RATE)
+        # 효과음이 마이크로 들어가 발화로 오인되지 않도록 재생 시간 동안만 마이크를 막는다.
+        self._ignore_until[source] = time.monotonic() + seconds + 0.25
+        if source == "device":
+            loop = self._loop
+            if loop is None or not self._device_connected:
+                return
+            pcm = self._scale_for_device(pcm)
+            half = (len(pcm) // 4) * 2          # 장치 버퍼가 넘치지 않게 둘로 나눠 보낸다
+            parts = [pcm[:half], pcm[half:]]
+
+            def send():
+                for part in parts:
+                    asyncio.ensure_future(self._device.send_audio(part))
+            loop.call_soon_threadsafe(send)
+        else:
+            with self._lock:
+                self._chime += pcm
 
     # ---------- Live API (asyncio 스레드) ----------
     async def _main(self):
@@ -619,7 +738,9 @@ class GeminiLiveBrain:
                                     self.events.put(("audio_start", lat))
                                 with self._lock: self._play += part.inline_data.data
                     if sc.input_transcription and sc.input_transcription.text:
-                        self.events.put(("text", "user", sc.input_transcription.text))
+                        self.events.put((
+                            "text", "user", sc.input_transcription.text,
+                            SOURCE_LABELS.get(self._out_src, "")))
                     if sc.output_transcription and sc.output_transcription.text:
                         self.events.put(("text", "core", sc.output_transcription.text))
                     if _is_final_turn_complete(sc):

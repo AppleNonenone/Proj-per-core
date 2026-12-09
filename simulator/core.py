@@ -151,7 +151,12 @@ class Core:
         elif k == "turn_done":
             self.turn_done = True
         elif k == "text":
-            print(f"  {'나' if ev[1] == 'user' else 'APEX'}: {ev[2]}")
+            if ev[1] == "user":
+                device = ev[3] if len(ev) > 3 and ev[3] else ""
+                who = f"나 ({device})" if device else "나"
+            else:
+                who = "APEX"
+            print(f"  {who}: {ev[2]}")
         elif k == "tool":
             print("[tool]", ev[1], ev[2])
             if ev[1] == "set_eye_color":
