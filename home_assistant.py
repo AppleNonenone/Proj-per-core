@@ -20,6 +20,7 @@ CALLBACK_PATH = "/oauth/callback"
 DEFAULT_MCP_PATH = "/api/mcp/assist"
 MAIN_MCP_PATH = "/api/mcp"
 CLIENT_METADATA_PATH = "/local/apex-mcp-client.json"
+ASSIST_CONTEXT_SNAPSHOT_URI = "homeassistant://assist/context-snapshot"
 _SCHEMA_KEYS = {
     "type", "description", "enum", "properties", "required", "items",
     "minimum", "maximum", "minLength", "maxLength", "format",
@@ -305,6 +306,8 @@ class HomeAssistantMCP:
         self.token_storage = OAuthTokenStorage()
         self.tool_aliases = {}
         self.gemini_tools = []
+        self.home_assistant_context = ""
+        self.inventory_error = None
 
     async def connect(self):
         import httpx
@@ -343,9 +346,37 @@ class HomeAssistantMCP:
             await self.session.initialize()
             result = await self.session.list_tools()
             self._create_gemini_tools(result.tools)
+            await self._load_initial_context()
         except Exception:
             await self.close()
             raise
+
+    async def _load_initial_context(self):
+        try:
+            resources = await self.session.list_resources()
+            snapshot = next(
+                (resource for resource in resources.resources
+                 if str(resource.uri) == ASSIST_CONTEXT_SNAPSHOT_URI),
+                None,
+            )
+            if snapshot is None:
+                self.inventory_error = (
+                    "Home Assistant did not provide a context snapshot.")
+                return
+
+            result = await self.session.read_resource(snapshot.uri)
+            text = [
+                content.text for content in result.contents
+                if isinstance(getattr(content, "text", None), str)
+                and content.text
+            ]
+            if not text:
+                self.inventory_error = (
+                    "Home Assistant returned an empty context snapshot.")
+                return
+            self.home_assistant_context = "\n".join(text)
+        except Exception as error:
+            self.inventory_error = _format_exception(error)
 
     def _create_gemini_tools(self, tools):
         declarations = []

@@ -98,6 +98,9 @@ or the Main URL (`/api/mcp`) is entered, APEX uses `/api/mcp/assist`. The server
 URL is saved in `.env` as `HA_MCP_URL`; OAuth tokens are stored locally in the
 ignored `.ha_mcp_oauth.json` file.
 
+On connection, APEX reads Home Assistant's Assist context snapshot and includes
+the exposed entity names, areas, and connection-time states in the model context.
+
 Home Assistant uses OAuth Client ID Metadata Documents instead of dynamic
 client registration. Copy `ha_oauth_client_metadata.json.example` to your Home
 Assistant `/config/www/apex-mcp-client.json`, replace `YOUR_HOME_ASSISTANT_HOST`

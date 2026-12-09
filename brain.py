@@ -358,15 +358,19 @@ class GeminiLiveBrain:
                     else:
                         self.events.put((
                             "ha_status",
-                            f"연결됨 ({len(ha_client.gemini_tools)}개 도구)",
-                            False,
+                            f"연결됨 ({len(ha_client.gemini_tools)}개 도구)"
+                            + (" · 기기/영역 목록 준비됨"
+                               if ha_client.home_assistant_context
+                               else f" · 초기 목록 오류: {ha_client.inventory_error}"),
+                            bool(ha_client.inventory_error),
                         ))
                 else:
                     self.events.put(("ha_status", "설정하려면 H 키", False))
                 model = self.model
                 config = live_session_config(
                     model, self.persona,
-                    ha_client.gemini_tools if ha_client is not None else ())
+                    ha_client.gemini_tools if ha_client is not None else (),
+                    ha_client.home_assistant_context if ha_client is not None else "")
                 reconnect = False
                 async with self.client.aio.live.connect(model=model, config=config) as session:
                     self.events.put(("status", f"Gemini Live 연결됨 ({model})"))
@@ -560,7 +564,9 @@ def pick_model(names):
     return None
 
 
-def live_session_config(model, persona: Persona, home_assistant_tools=()):
+def live_session_config(
+    model, persona: Persona, home_assistant_tools=(), home_assistant_context=""
+):
     color_names = ", ".join(persona.named_eye_colors)
     motor_assignments = "; ".join(
         f"{motor.motor_id}: {motor.description}" for motor in MOTOR_MODELS)
@@ -602,6 +608,16 @@ def live_session_config(model, persona: Persona, home_assistant_tools=()):
         "one combined summary; never repeat confirmations. Report tool failures "
         "once without claiming success. One brief quip is fine, but avoid tangents."
     )
+    if home_assistant_context:
+        system_instruction += (
+            "\nHome Assistant startup inventory (snapshot):\n"
+            f"{home_assistant_context}\n"
+            "Use the listed names, areas, and entity IDs to match requests. "
+            "The snapshot only includes entities exposed to the configured "
+            "assistant and may be stale; use tool results for current state. "
+            "If an item is not present or a tool fails, do not claim that the "
+            "requested action succeeded."
+        )
     speech_config = {
         "voice_config": {"prebuilt_voice_config": {"voice_name": persona.voice}},
     }
