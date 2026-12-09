@@ -49,6 +49,10 @@ class SimPlatform(Platform):
         self.input_position, self.output_position = 0, 0
         self.live_models, self.model_position = [], 0
         self.device_error = None
+        self.ha_status = "설정하려면 H 키"
+        self.ha_error = False
+        self.ha_config_open = False
+        self.ha_fields = [""]
         self._load_audio_devices()
 
     def _load_audio_devices(self):
@@ -124,6 +128,18 @@ class SimPlatform(Platform):
     def set_status(self, message, error=False):
         self.status_message, self.status_error = message, error
 
+    def set_ha_status(self, message, error=False):
+        self.ha_status, self.ha_error = message, error
+
+    def open_ha_config(self, url):
+        self.ha_fields = [url]
+        self.ha_config_open = True
+        pygame.key.start_text_input()
+
+    def close_ha_config(self):
+        self.ha_config_open = False
+        pygame.key.stop_text_input()
+
     def _cycle_device(self, direction, delta):
         devices = self.input_devices if direction == "input" else self.output_devices
         if not devices:
@@ -178,9 +194,31 @@ class SimPlatform(Platform):
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 ev.append("quit")
+            elif self.ha_config_open and e.type == pygame.TEXTINPUT:
+                value = e.text.replace("\r", "").replace("\n", "")
+                field = self.ha_fields[0]
+                if len(field) + len(value) <= 2048:
+                    self.ha_fields[0] += value
+            elif self.ha_config_open and e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_ESCAPE:
+                    self.close_ha_config()
+                elif e.key == pygame.K_BACKSPACE:
+                    self.ha_fields[0] = self.ha_fields[0][:-1]
+                elif e.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    self.close_ha_config()
+                    ev.append(("ha_oauth_connect", self.ha_fields[0]))
+            elif self.ha_config_open and e.type == pygame.MOUSEBUTTONDOWN:
+                if e.button == 1 and 340 <= e.pos[0] <= 610 and 390 <= e.pos[1] <= 436:
+                    self.close_ha_config()
+                    ev.append(("ha_oauth_connect", self.ha_fields[0]))
+                elif e.button == 1 and 630 <= e.pos[0] <= 900 and 390 <= e.pos[1] <= 436:
+                    self.close_ha_config()
+                    ev.append(("ha_oauth_disconnect",))
             elif e.type == pygame.KEYDOWN:
                 if e.key == pygame.K_SPACE: ev.append("wake")
                 elif e.key == pygame.K_ESCAPE: ev.append("quit")
+                elif e.key == pygame.K_h:
+                    ev.append(("open_ha_config",))
             elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
                 self.dragging_model = False
                 self.dragging_motor = None
@@ -307,6 +345,10 @@ class SimPlatform(Platform):
         s.blit(self.small_font.render(status, True, status_color), (PANEL_X, 179))
         self._draw_meter("MIC SIGNAL", self.mic_level, 203, (70, 190, 245))
         self._draw_meter("SPEAKER SIGNAL", self.speaker_level, 228, (100, 225, 140))
+        ha_color = (255, 125, 110) if self.ha_error else (150, 210, 175)
+        s.blit(self.small_font.render(
+            self._fit_text(f"HOME ASSISTANT MCP: {self.ha_status}", PANEL_RIGHT - PANEL_X),
+            True, ha_color), (PANEL_X, 248))
 
         s.blit(self.font.render("Virtual GPIO", True, (200, 200, 210)), (PANEL_X, 265))
         x0, x1 = PANEL_X, PANEL_RIGHT
@@ -347,7 +389,45 @@ class SimPlatform(Platform):
             value = self.small_font.render(f"{position:.2f}", True, (220, 225, 235))
             s.blit(value, (PANEL_RIGHT - 38, y))
         iris_color = tuple(channel / 255.0 for channel in self.col_now)
+        if self.ha_config_open:
+            self._draw_ha_config()
         self.cad_model.render(
             render_positions, s, (PANEL_X, H), iris_color=iris_color)
         pygame.display.flip()
         return dt
+
+    def _draw_ha_config(self):
+        s = self.screen
+        overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 205))
+        s.blit(overlay, (0, 0))
+        panel = pygame.Rect(300, 190, 640, 380)
+        pygame.draw.rect(s, (28, 31, 40), panel, border_radius=12)
+        pygame.draw.rect(s, (90, 105, 130), panel, width=2, border_radius=12)
+        s.blit(self.font.render("Home Assistant OAuth 연결", True, (235, 240, 250)),
+               (340, 220))
+        s.blit(self.small_font.render(
+            "먼저 HA /config/www에 OAuth 메타데이터 파일을 설치하세요 (README 참고).",
+            True, (185, 195, 210)), (340, 252))
+        s.blit(self.small_font.render(
+            "Main URL을 사용합니다. 서버 주소만 입력하면 /api/mcp가 추가됩니다.",
+            True, (185, 195, 210)), (340, 270))
+        s.blit(self.small_font.render("MCP 서버 URL", True, (195, 205, 220)),
+               (340, 294))
+        field = pygame.Rect(340, 314, 560, 46)
+        pygame.draw.rect(s, (17, 19, 25), field, border_radius=5)
+        pygame.draw.rect(s, (115, 175, 235), field, width=2, border_radius=5)
+        text = self._fit_text(self.ha_fields[0], field.width - 22)
+        s.blit(self.small_font.render(text, True, (225, 230, 240)),
+               (field.x + 10, field.y + 15))
+        login_button = pygame.Rect(340, 390, 270, 46)
+        logout_button = pygame.Rect(630, 390, 270, 46)
+        pygame.draw.rect(s, (54, 95, 135), login_button, border_radius=6)
+        pygame.draw.rect(s, (75, 65, 70), logout_button, border_radius=6)
+        s.blit(self.font.render("OAuth 로그인", True, (245, 248, 255)),
+               (login_button.x + 84, login_button.y + 14))
+        s.blit(self.font.render("로그인 정보 삭제", True, (245, 235, 235)),
+               (logout_button.x + 100, logout_button.y + 14))
+        s.blit(self.small_font.render(
+            "로그인 승인 후 이 앱으로 돌아오세요.  ENTER: 로그인  ESC: 닫기",
+            True, (175, 185, 200)), (380, 472))

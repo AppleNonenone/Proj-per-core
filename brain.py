@@ -11,6 +11,7 @@ import asyncio, collections, os, queue, threading, time
 
 from persona import Persona, save_persona_model
 from hal import MOTOR_MODELS
+from home_assistant import HomeAssistantMCP, load_config
 
 LIVE_MODEL_CANDIDATES = (
     "gemini-4-live",
@@ -83,6 +84,8 @@ class GeminiLiveBrain:
         self._model_change, self._shutdown = None, None
         self._stopping = threading.Event()
         self._thread = None
+        self._ha_url = load_config()
+        self._ha_change = None
 
     # ---------- 외부 인터페이스 ----------
     @property
@@ -146,6 +149,11 @@ class GeminiLiveBrain:
         self.events.put(("status", f"Live 모델 변경 중: {model}"))
         if self._loop is not None and self._model_change is not None:
             self._loop.call_soon_threadsafe(self._model_change.set)
+
+    def set_home_assistant_config(self, url):
+        self._ha_url = url
+        if self._loop is not None and self._ha_change is not None:
+            self._loop.call_soon_threadsafe(self._ha_change.set)
 
     def _open_audio_streams(self):
         self.close_audio_streams()
@@ -321,24 +329,50 @@ class GeminiLiveBrain:
         self._mic_q = asyncio.Queue(maxsize=200)
         self._model_change = asyncio.Event()
         self._shutdown = asyncio.Event()
+        self._ha_change = asyncio.Event()
         self._loop = loop
         while not self._stopping.is_set():
+            ha_client = None
             try:
+                self._ha_change.clear()
+                if self._ha_url:
+                    ha_client = HomeAssistantMCP(
+                        self._ha_url,
+                        lambda message: self.events.put(
+                            ("ha_status", message, False)),
+                    )
+                    try:
+                        await ha_client.connect()
+                    except Exception as e:
+                        await ha_client.close()
+                        ha_client = None
+                        self.events.put(("ha_status", f"MCP 연결 실패: {e}", True))
+                    else:
+                        self.events.put((
+                            "ha_status",
+                            f"연결됨 ({len(ha_client.gemini_tools)}개 도구)",
+                            False,
+                        ))
+                else:
+                    self.events.put(("ha_status", "설정하려면 H 키", False))
                 model = self.model
-                config = live_session_config(model, self.persona)
+                config = live_session_config(
+                    model, self.persona,
+                    ha_client.gemini_tools if ha_client is not None else ())
                 reconnect = False
                 async with self.client.aio.live.connect(model=model, config=config) as session:
                     self.events.put(("status", f"Gemini Live 연결됨 ({model})"))
                     tasks = [
                         asyncio.create_task(self._send(session)),
-                        asyncio.create_task(self._recv(session)),
+                        asyncio.create_task(self._recv(session, ha_client)),
                         asyncio.create_task(self._model_change.wait()),
                         asyncio.create_task(self._shutdown.wait()),
+                        asyncio.create_task(self._ha_change.wait()),
                     ]
                     try:
                         done, _ = await asyncio.wait(
                             tasks, return_when=asyncio.FIRST_COMPLETED)
-                        if tasks[2] in done:
+                        if tasks[2] in done or tasks[4] in done:
                             reconnect = True
                         elif tasks[3] not in done:
                             for task in done:
@@ -364,6 +398,9 @@ class GeminiLiveBrain:
                     await asyncio.wait_for(self._shutdown.wait(), timeout=3)
                 except asyncio.TimeoutError:
                     pass
+            finally:
+                if ha_client is not None:
+                    await ha_client.close()
 
     async def _send(self, session):
         while True:
@@ -377,7 +414,7 @@ class GeminiLiveBrain:
             await session.send_realtime_input(
                 audio=self.types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
-    async def _recv(self, session):
+    async def _recv(self, session, ha_client=None):
         types = self.types
         while True:                       # receive()는 한 턴이 끝나면 종료되므로 반복
             async for r in session.receive():
@@ -403,8 +440,31 @@ class GeminiLiveBrain:
                 if r.tool_call:
                     resp = []
                     for fc in r.tool_call.function_calls:
-                        self.events.put(("tool", fc.name, dict(fc.args or {})))
-                        resp.append(types.FunctionResponse(name=fc.name, id=fc.id, response={"result": "ok"}))
+                        arguments = dict(fc.args or {})
+                        tool_name = fc.name
+                        if (ha_client is not None
+                                and tool_name in ha_client.tool_aliases):
+                            remote_name = ha_client.tool_aliases[tool_name]
+                            self.events.put((
+                                "ha_status", f"Home Assistant 도구 실행: {remote_name}", False))
+                            try:
+                                response = await ha_client.call_tool(
+                                    remote_name, arguments)
+                                if "error" in response:
+                                    self.events.put((
+                                        "ha_status",
+                                        f"Home Assistant 도구 오류: {remote_name}",
+                                        True,
+                                    ))
+                            except Exception as e:
+                                response = {"error": str(e)}
+                                self.events.put((
+                                    "ha_status", f"MCP 도구 실행 실패: {e}", True))
+                        else:
+                            self.events.put(("tool", tool_name, arguments))
+                            response = {"result": "ok"}
+                        resp.append(types.FunctionResponse(
+                            name=tool_name, id=fc.id, response=response))
                     await session.send_tool_response(function_responses=resp)
 
 
@@ -492,7 +552,7 @@ def pick_model(names):
     return None
 
 
-def live_session_config(model, persona: Persona):
+def live_session_config(model, persona: Persona, home_assistant_tools=()):
     color_names = ", ".join(persona.named_eye_colors)
     motor_assignments = "; ".join(
         f"{motor.motor_id}: {motor.description}" for motor in MOTOR_MODELS)
@@ -519,12 +579,18 @@ def live_session_config(model, persona: Persona):
                           "description": "Normalized target position from 0.0 to 1.0."},
          }, "required": ["motor_id", "position"]}},
     ]}]
+    if home_assistant_tools:
+        tools[0]["function_declarations"].extend(home_assistant_tools)
     system_instruction = (
         f"You are {persona.name}. {persona.personality_prompt} "
         f"The local wake word '{persona.wake_word}' activated this conversation. "
         "Treat the user's following speech as addressed to you. "
         "When asked to move the robot's eye or mechanical parts, use "
-        "set_motor_position with the matching motor ID."
+        "set_motor_position with the matching motor ID. "
+        "When asked to control Home Assistant, use the matching Home Assistant "
+        "MCP tool and report its result accurately. Keep spoken replies fairly "
+        "concise: answer directly, usually in 1-3 short sentences. Add at most "
+        "one brief aside; avoid long tangents and repetition."
     )
     speech_config = {
         "voice_config": {"prebuilt_voice_config": {"voice_name": persona.voice}},

@@ -1,4 +1,6 @@
 .env
+.ha_mcp_oauth.json
+.ha_mcp_oauth.json.tmp
 .venv/
 __pycache__/
 .vscode/

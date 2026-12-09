@@ -1,7 +1,8 @@
 import math, random
 from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE
 from sim import SimPlatform      # 하드웨어 단계: from pi_platform import PiPlatform
-from brain import make_brain
+from brain import GeminiLiveBrain, make_brain
+from home_assistant import clear_oauth_credentials, load_config, save_config
 from persona import load_persona
 
 
@@ -142,6 +143,9 @@ class Core:
         elif k in ("status", "error"):
             print(f"[{k}]", ev[1])
             self.p.set_status(ev[1], error=(k == "error"))
+        elif k == "ha_status":
+            print("[home assistant]", ev[1])
+            self.p.set_ha_status(ev[1], error=ev[2])
 
     def update(self, dt, events):
         self.motion_t += dt
@@ -190,6 +194,9 @@ if __name__ == "__main__":
     persona = load_persona()
     plat = SimPlatform(persona.eye_colors["sleep"])
     brain = make_brain(persona)
+    ha_url = load_config()
+    plat.set_ha_status(
+        "저장된 URL - H 키로 OAuth 연결" if ha_url else "설정하려면 H 키")
     plat.set_live_models(brain.available_models, brain.model)
     brain.set_audio_devices(input_device=plat.input_device,
                             output_device=plat.output_device)
@@ -199,7 +206,36 @@ if __name__ == "__main__":
         ev = plat.poll_events()
         if "quit" in ev: break
         for event in ev:
-            if isinstance(event, tuple) and event[0] == "audio_device":
+            if isinstance(event, tuple) and event[0] == "open_ha_config":
+                plat.open_ha_config(load_config())
+            elif isinstance(event, tuple) and event[0] == "ha_oauth_connect":
+                try:
+                    url = save_config(event[1])
+                except (OSError, ValueError) as error:
+                    plat.set_ha_status(f"설정 저장 실패: {error}", error=True)
+                else:
+                    if isinstance(brain, GeminiLiveBrain):
+                        brain.set_home_assistant_config(url)
+                        plat.set_ha_status(
+                            "OAuth 연결 중..." if url else "MCP URL을 입력하세요",
+                            error=not bool(url),
+                        )
+                    else:
+                        plat.set_ha_status(
+                            "URL 저장됨 - Gemini Live 모드가 필요합니다",
+                            error=bool(url),
+                        )
+            elif isinstance(event, tuple) and event[0] == "ha_oauth_disconnect":
+                try:
+                    save_config("")
+                    clear_oauth_credentials()
+                except OSError as error:
+                    plat.set_ha_status(f"OAuth 연결 해제 실패: {error}", error=True)
+                else:
+                    if isinstance(brain, GeminiLiveBrain):
+                        brain.set_home_assistant_config("")
+                    plat.set_ha_status("OAuth 로그인 정보가 로컬에서 삭제되었습니다.")
+            elif isinstance(event, tuple) and event[0] == "audio_device":
                 _, direction, device_index = event
                 if direction == "input":
                     brain.set_audio_devices(input_device=device_index)

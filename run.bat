@@ -16,10 +16,10 @@ if not exist ".venv\Scripts\python.exe" (
   if errorlevel 1 goto :failed
 )
 
-if not exist ".venv\.setup_complete" (
+if not exist ".venv\.setup_complete_v2" (
   ".venv\Scripts\python.exe" -m pip install -r requirements.txt
   if errorlevel 1 goto :failed
-  type nul > ".venv\.setup_complete"
+  type nul > ".venv\.setup_complete_v2"
   if errorlevel 1 goto :failed
 )
 

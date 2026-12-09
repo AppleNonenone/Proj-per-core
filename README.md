@@ -86,3 +86,22 @@ control.
 
 The Gemini API key is requested only when no key is available in the environment
 or `.env`. A key entered at the prompt is saved to `.env` for later runs.
+
+## Home Assistant MCP
+
+Press `H` in the simulator to enter the Home Assistant MCP server URL and start
+OAuth login in your browser. After approving the connection, return to APEX.
+The local callback uses `http://127.0.0.1:8765/oauth/callback`; keep that port
+available. Use the **Main URL** shown under **Settings > System > AI**; unlike
+the Device Control URL, it exposes all tool sets enabled for that endpoint. If
+only the server host is entered, APEX appends `/api/mcp`. The server URL is
+saved in `.env` as `HA_MCP_URL`; OAuth tokens are stored locally in the
+ignored `.ha_mcp_oauth.json` file.
+
+Home Assistant uses OAuth Client ID Metadata Documents instead of dynamic
+client registration. Copy `ha_oauth_client_metadata.json.example` to your Home
+Assistant `/config/www/apex-mcp-client.json`, replace `YOUR_HOME_ASSISTANT_HOST`
+with the host APEX uses, and verify that
+`https://YOUR_HOME_ASSISTANT_HOST/local/apex-mcp-client.json` serves that JSON
+directly. APEX uses this URL as the OAuth client ID. This requires a Gemini Live
+API key; `--fake` mode does not execute MCP tools.
