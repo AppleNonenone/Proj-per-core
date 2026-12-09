@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 
-from ui_common import (
+from common.ui_common import (
     apply_dark_styles, hex_color, readable_color, list_audio_devices as _list_audio_devices,
     load_aperture_image as _load_aperture_image,
 )
@@ -260,12 +260,23 @@ class AssistantApp:
         if state is not None:
             self.avatar_state = state
             self.status.configure(fg=self._avatar_color())
+            self._notify_device(message)
             self._draw_avatar()
             if hasattr(self, "tray"):
                 self.tray.icon = self._make_tray_image(
                     self._avatar_color())
         if hasattr(self, "tray"):
             self.tray.title = f"APEX - {message}"
+
+    def _notify_device(self, message):
+        """M5 장치에 현재 상태를 알린다 (장치가 연결돼 있지 않으면 무시된다)."""
+        if self.avatar_state == "error":
+            key, rgb = "error", self.ERROR_COLOR
+        else:
+            key = self.STATE_EYE_KEY.get(self.avatar_state, "sleep")
+            rgb = self.persona.eye_colors[key]
+        self.brain.set_device_state(
+            "sleep" if key == "sleep" else key, rgb, message)
 
     def _avatar_color(self):
         if self.avatar_state == "error":
@@ -309,7 +320,8 @@ class AssistantApp:
             self.last_activity = time.monotonic()
         if kind in ("speech_start", "speech_end"):
             self.tool_done_pending = False
-        if kind == "wake_word":
+        if kind == "wake_word" or (
+                kind == "button" and event[1] == "click" and self._is_asleep()):
             self.brain.set_listening(True)
             self.listening_until = time.monotonic() + self.persona.listen_timeout_seconds
             self.awaiting_response = False
@@ -460,8 +472,8 @@ class AssistantApp:
 
 
 def run_assistant_mode():
-    from brain import FakeBrain, make_brain
-    from persona import load_persona
+    from common.brain import FakeBrain, make_brain
+    from common.persona import load_persona
 
     persona = load_persona()
     brain = make_brain(persona)

@@ -10,9 +10,9 @@ from pathlib import Path
 import pygame
 import sounddevice as sd
 
-import ui_common as ui
-from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE, MOTOR_MODELS, Platform, PIN_MAP
-from cad_renderer import CadModel
+from common import ui_common as ui
+from common.hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE, MOTOR_MODELS, Platform, PIN_MAP
+from simulator.cad_renderer import CadModel
 
 W, H = 720, 760            # 3D window size
 PANEL_WIDTH = 470          # control panel width
@@ -249,7 +249,7 @@ class SimPlatform(Platform):
         tk = self.tk
         self.ha_page = tk.Frame(self.body, bg=ui.PAGE, padx=14, pady=12)
         tk.Label(
-            self.ha_page, text="Home Assistant OAuth 연결", fg=ui.TEXT,
+            self.ha_page, text="Home Assistant 연결", fg=ui.TEXT,
             bg=ui.PAGE, font=("Segoe UI", 12, "bold"),
         ).pack(anchor="w")
         tk.Label(
@@ -269,10 +269,23 @@ class SimPlatform(Platform):
         self.ha_entry.pack(fill="x", ipady=8)
         self.ha_entry.bind("<Return>", lambda _e: self._ha_connect())
         self.ha_entry.bind("<Escape>", lambda _e: self.close_ha_config())
+        tk.Label(
+            self.ha_page, text="장기 액세스 토큰 (선택)", fg=ui.MUTED,
+            bg=ui.PAGE, font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(12, 2))
+        self.ha_token_entry = tk.Entry(
+            self.ha_page, bg=ui.FIELD, fg="#f9fafb", insertbackground="#f9fafb",
+            relief="flat", font=("Segoe UI", 10), show="\u2022")
+        self.ha_token_entry.pack(fill="x", ipady=8)
+        self.ha_token_entry.bind("<Return>", lambda _e: self._ha_connect())
+        self.ha_token_hint = tk.Label(
+            self.ha_page, justify="left", anchor="w", fg=ui.MUTED, bg=ui.PAGE,
+            font=("Segoe UI", 8), wraplength=PANEL_WIDTH - 70)
+        self.ha_token_hint.pack(anchor="w", pady=(4, 0))
         buttons = tk.Frame(self.ha_page, bg=ui.PAGE)
         buttons.pack(fill="x", pady=(14, 0))
         tk.Button(
-            buttons, text="OAuth 로그인", command=self._ha_connect,
+            buttons, text="연결", command=self._ha_connect,
             fg="#07131c", bg=ui.ACCENT, activebackground=ui.ACCENT_ACTIVE,
             relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5,
         ).pack(side="left")
@@ -321,8 +334,9 @@ class SimPlatform(Platform):
 
     def _ha_connect(self):
         url = self.ha_entry.get()
+        token = self.ha_token_entry.get()
         self.close_ha_config()
-        self._events.append(("ha_oauth_connect", url))
+        self._events.append(("ha_oauth_connect", url, token))
 
     def _ha_disconnect(self):
         self.close_ha_config()
@@ -406,11 +420,17 @@ class SimPlatform(Platform):
         self.ha_label.configure(
             text=message[:90], fg=ui.ERROR if error else ui.OK)
 
-    def open_ha_config(self, url):
+    def open_ha_config(self, url, token_saved=False):
         self.main_page.pack_forget()
         self.ha_page.pack(fill="both", expand=True)
         self.ha_entry.delete(0, "end")
         self.ha_entry.insert(0, url or "")
+        self.ha_token_entry.delete(0, "end")
+        self.ha_token_hint.configure(text=(
+            "저장된 토큰을 사용 중입니다. 비워 두면 그대로 유지하고, 새 값을 "
+            "입력하면 교체합니다." if token_saved else
+            "HA 프로필 > 보안 > 장기 액세스 토큰에서 발급합니다. 입력하면 OAuth "
+            "로그인 없이 연결하며 만료되지 않습니다. 비워 두면 OAuth를 사용합니다."))
         self.ha_entry.focus_set()
 
     def close_ha_config(self):

@@ -1,0 +1,8 @@
+"""Project-level paths. Config and data stay at the repository root, whatever the package layout."""
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENV_PATH = os.path.join(ROOT, ".env")
+PERSONA_PATH = os.path.join(ROOT, "persona.json")
+OAUTH_TOKEN_PATH = os.path.join(ROOT, ".ha_mcp_oauth.json")
+MODELS_DIR = os.path.join(ROOT, "models")

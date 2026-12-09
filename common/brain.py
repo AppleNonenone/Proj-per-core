@@ -9,9 +9,10 @@ is_playing, level(0~1, 출력 음량), close()
 """
 import asyncio, collections, os, queue, threading, time
 
-from persona import Persona, save_persona_model
-from hal import MOTOR_MODELS
-from home_assistant import HomeAssistantMCP, load_config
+from common.paths import ENV_PATH, MODELS_DIR
+from common.persona import Persona, save_persona_model
+from common.hal import MOTOR_MODELS
+from common.home_assistant import HomeAssistantMCP, load_config
 
 LIVE_MODEL_CANDIDATES = (
     "gemini-4-live",
@@ -47,6 +48,7 @@ class FakeBrain:
 
     def start(self): pass
     def close(self): pass
+    def set_device_state(self, state, rgb=None, text=""): pass
     def set_audio_devices(
         self, input_device=_UNSET_AUDIO_DEVICE,
         output_device=_UNSET_AUDIO_DEVICE,
@@ -115,11 +117,20 @@ class GeminiLiveBrain:
         self._ha_url = load_config()
         self._ha_change = None
         self._pending_text = queue.Queue()
+        # M5 장치(Wi-Fi 마이크/스피커) 연동
+        self._device = None
+        self._device_connected = False
+        self._device_buf = bytearray()
+        self._device_tail_until = 0.0
+        self._device_flush = False
+        self._device_state = None
 
     # ---------- 외부 인터페이스 ----------
     @property
     def is_playing(self):
-        return len(self._play) > 0
+        # 장치로 보낸 음성은 장치 버퍼에서 잠시 더 재생되므로 꼬리 시간을 둔다.
+        return len(self._play) > 0 or (
+            self._device_connected and time.monotonic() < self._device_tail_until)
 
     def set_listening(self, on):
         self._listening = on
@@ -151,15 +162,21 @@ class GeminiLiveBrain:
 
     def start(self):
         model_path = os.getenv("APEX_MODEL_PATH") or os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "models", "vosk-model-small-en-us-0.15")
+            MODELS_DIR, "vosk-model-small-en-us-0.15")
+        korean_model_path = os.getenv("APEX_KO_MODEL_PATH") or os.path.join(
+            MODELS_DIR, "vosk-model-small-ko-0.22")
         try:
-            from wakeword import WakeWordDetector
+            from common.wakeword import WakeWordDetector
             self._wake_detector = WakeWordDetector(
                 model_path, self._on_wake_word,
                 lambda message: self.events.put(("error", message)),
-                wake_word=self.persona.wake_word)
-            self.events.put(("status", f"로컬 {self.persona.wake_word} 웨이크워드 감지 준비됨"))
+                wake_word=self.persona.wake_word,
+                korean_model_path=korean_model_path,
+                korean_name=self.persona.korean_name)
+            names = self.persona.wake_word
+            if self._wake_detector.korean_enabled:
+                names += f" / {self.persona.korean_name}"
+            self.events.put(("status", f"로컬 웨이크워드 감지 준비됨: {names}"))
         except (ImportError, FileNotFoundError, RuntimeError) as e:
             self.events.put(("error", f"로컬 웨이크워드 사용 불가: {e} (SPACE 키는 계속 사용할 수 있습니다)"))
         self._audio_started = True
@@ -207,6 +224,8 @@ class GeminiLiveBrain:
 
     def _open_audio_streams(self):
         self.close_audio_streams()
+        if self._device_connected:      # 장치가 연결된 동안은 PC 마이크/스피커를 쓰지 않는다
+            return
         input_stream = output_stream = None
         try:
             input_stream = self.sd.RawInputStream(
@@ -252,6 +271,101 @@ class GeminiLiveBrain:
         if self._wake_detector is not None:
             self._wake_detector.close()
         self.client.close()
+
+    # ---------- M5 장치 (asyncio 스레드) ----------
+    def _start_device_server(self):
+        token = read_env("APEX_DEVICE_TOKEN")
+        if not token:
+            return          # 토큰이 없으면 서버를 열지 않는다
+        from m5echo.device_server import DeviceServer
+
+        try:
+            port = int(read_env("APEX_DEVICE_PORT") or 8766)
+        except ValueError:
+            port = 8766
+        self._device = DeviceServer(
+            token, port, self._device_on_audio, self._device_on_button,
+            self._device_on_connection,
+            lambda message: self.events.put(("error", message)))
+        self._device_tasks = [
+            asyncio.ensure_future(self._device.run()),
+            asyncio.ensure_future(self._device_pump()),
+        ]
+        self.events.put(("status", f"M5 장치 대기 중 (포트 {port})"))
+
+    def _device_on_audio(self, data):
+        """장치 마이크 음성(16 kHz, 16-bit)을 PC 마이크와 같은 512샘플 블록으로 처리."""
+        step = self.BLOCK * 2
+        self._device_buf += data
+        while len(self._device_buf) >= step:
+            frame = bytes(self._device_buf[:step])
+            del self._device_buf[:step]
+            self._on_mic(frame, self.BLOCK, None, None)
+
+    def _device_on_button(self, action):
+        if action == "hold":           # 길게 누르기: 재생 중단
+            with self._lock:
+                self._play.clear()
+            self._device_flush = True
+        self.events.put(("button", action))
+
+    def _device_on_connection(self, connected, name):
+        self._device_connected = connected
+        self._device_buf.clear()
+        if connected:
+            self.close_audio_streams()
+            self.events.put(("status", f"M5 장치 연결됨: {name} (마이크/스피커로 사용)"))
+            if self._device_state:
+                asyncio.ensure_future(self._device.send_json(self._device_state))
+        else:
+            with self._lock:
+                self._play.clear()
+            self.level = 0.0
+            self.events.put(("status", "M5 장치 연결 끊김 - PC 마이크/스피커로 복귀"))
+            if self._audio_started and not self._stopping.is_set():
+                self._open_audio_streams()
+
+    async def _device_pump(self):
+        """Gemini 음성을 장치로 실시간 속도에 맞춰 보낸다 (장치 버퍼 오버플로 방지)."""
+        due, last = 0.0, time.monotonic()
+        burst_cap = 0.2 * self.OUT_RATE * 2        # 시작 시 최대 0.2초 분량을 한꺼번에
+        while True:
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            due = min(due + (now - last) * self.OUT_RATE * 2, burst_cap)
+            last = now
+            if not self._device_connected:
+                due = 0.0
+                continue
+            if self._device_flush:
+                self._device_flush = False
+                due = 0.0
+                await self._device.send_json({"type": "flush"})
+            count = int(due) & ~1
+            with self._lock:
+                chunk = bytes(self._play[:count])
+                del self._play[:count]
+            if not chunk:
+                self.level = 0.0
+                continue
+            due -= len(chunk)
+            self._device_tail_until = now + 0.4
+            self._ignore_mic_until = now + PLAYBACK_MUTE_SECONDS
+            self.level = min(1.0, self._rms(chunk) / 8000)
+            await self._device.send_audio(chunk)
+
+    def set_device_state(self, state, rgb=None, text=""):
+        """UI 상태(sleep/wake/listen/think/speak/error)를 장치에 알린다 (화면이 있는 장치용)."""
+        message = {"type": "state", "state": state, "text": text}
+        if rgb is not None:
+            message["color"] = [int(c) for c in rgb]
+        if message == self._device_state:
+            return
+        self._device_state = message
+        loop = self._loop
+        if loop is not None and self._device_connected:
+            loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self._device.send_json(message)))
 
     # ---------- 오디오 콜백 (PortAudio 스레드) ----------
     def _rms(self, data):
@@ -314,7 +428,8 @@ class GeminiLiveBrain:
         else:
             self._voice_streak = 0
 
-    def _on_wake_word(self, phrase, wake_ended_at=None):
+    def _on_wake_word(self, phrase, wake_ended_at=None, wake_started_at=None,
+                      language="en"):
         loop = self._loop
         if loop is None or self._listening:
             return
@@ -322,13 +437,18 @@ class GeminiLiveBrain:
             buffered_audio = list(self._pre_roll)
             self._pre_roll.clear()
         wake_ended_at = time.monotonic() if wake_ended_at is None else wake_ended_at
+        # 영어 호출어(APEX)는 Gemini 로 보내지 않고 잘라낸다. 한국어 이름(춘식)은
+        # Gemini 가 듣고 한국어로 전환하도록 호출어 자체도 함께 보낸다.
+        cut_at = wake_ended_at
+        if language == "ko" and wake_started_at is not None:
+            cut_at = wake_started_at
         followup_audio = []
         voiced_streak = 0
         has_followup_speech = False
-        last_voice = wake_ended_at
+        last_voice = cut_at
         for captured_at, chunk in buffered_audio:
             sample_offset = max(
-                0, int((wake_ended_at - captured_at) * self.IN_RATE))
+                0, int((cut_at - captured_at) * self.IN_RATE))
             chunk = chunk[min(len(chunk), sample_offset * 2):]
             if not chunk:
                 continue
@@ -389,6 +509,7 @@ class GeminiLiveBrain:
         self._ha_change = asyncio.Event()
         self._loop = loop
         self._flush_pending_text()
+        self._start_device_server()
         while not self._stopping.is_set():
             ha_client = None
             try:
@@ -488,6 +609,7 @@ class GeminiLiveBrain:
                 if sc:
                     if sc.interrupted:
                         with self._lock: self._play.clear()
+                        self._device_flush = True
                     if sc.model_turn:
                         for part in sc.model_turn.parts:
                             if part.inline_data and part.inline_data.data:
@@ -541,7 +663,6 @@ class GeminiLiveBrain:
                     await session.send_tool_response(function_responses=resp)
 
 
-ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
 
 def _ask_key():
@@ -625,6 +746,20 @@ def pick_model(names):
     return None
 
 
+def korean_call_forms(name):
+    """한국어 이름을 부르는 형태들 (춘식 -> 춘식, 춘식아, 춘식이 / 춘식이 -> 춘식이, 춘식아, 춘식이야)."""
+    forms = [name]
+    last = name[-1:]
+    if "가" <= last <= "힣":
+        if (ord(last) - 0xAC00) % 28:           # 받침 있음
+            forms += [name + "아", name + "이"]
+        else:
+            forms += [name + "야"]
+        if name.endswith("이") and len(name) > 1:
+            forms.append(name[:-1] + "아")
+    return list(dict.fromkeys(forms))
+
+
 def live_session_config(
     model, persona: Persona, home_assistant_tools=(), home_assistant_context=""
 ):
@@ -669,6 +804,21 @@ def live_session_config(
         "one combined summary; never repeat confirmations. Report tool failures "
         "once without claiming success. One brief quip is fine, but avoid tangents."
     )
+    if persona.korean_name:
+        system_instruction += (
+            f" Your primary name is {persona.name}; answer to it. You also have a "
+            f"Korean name, '{persona.korean_name}', and answer to that as well. "
+            "Speak English by default. As soon as the user addresses you by your "
+            "Korean name (" + ", ".join(
+                f"'{form}'" for form in korean_call_forms(persona.korean_name))
+            + ", or its romanization), "
+            "switch to natural spoken Korean and keep replying only in Korean for "
+            "the rest of the conversation, keeping the same personality and "
+            "delivering jokes and tone in Korean rather than translating word for "
+            f"word. If the user later calls you {persona.name} again, switch back "
+            "to English. Do not announce the switch beyond one short, natural "
+            "acknowledgement."
+        )
     if home_assistant_context:
         system_instruction += (
             "\nHome Assistant startup inventory (snapshot):\n"
@@ -690,7 +840,8 @@ def live_session_config(
         "tools": tools,
         "speech_config": speech_config,
         "input_audio_transcription": {
-            "custom_vocabulary": [persona.wake_word],
+            "custom_vocabulary": [
+                word for word in (persona.wake_word, persona.korean_name) if word],
         },
         "output_audio_transcription": {},
     }

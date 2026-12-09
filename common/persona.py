@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 
-PERSONA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona.json")
+from common.paths import PERSONA_PATH
 REQUIRED_EYE_STATES = ("sleep", "wake", "listen", "think", "speak")
 
 
@@ -19,12 +19,20 @@ class Persona:
     listen_timeout_seconds: float
     eye_colors: dict[str, tuple[int, int, int]]
     named_eye_colors: dict[str, tuple[int, int, int]]
+    korean_name: str = ""   # 한국어 호칭. 이 이름으로 부르면 이후 한국어로 답한다 (선택)
 
 
 def _required_text(data, key, section):
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"persona.json: '{section}.{key}' must be a non-empty string")
+    return value.strip()
+
+
+def _optional_text(data, key, section):
+    value = data.get(key, "")
+    if not isinstance(value, str):
+        raise ValueError(f"persona.json: '{section}.{key}' must be a string")
     return value.strip()
 
 
@@ -71,6 +79,7 @@ def load_persona(path=PERSONA_PATH):
         listen_timeout_seconds=float(timeout),
         eye_colors=eye_colors,
         named_eye_colors=_read_colors(data.get("named_eye_colors"), "named_eye_colors"),
+        korean_name=_optional_text(agent, "korean_name", "agent"),
     )
 
 

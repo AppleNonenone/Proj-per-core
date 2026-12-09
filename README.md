@@ -1,5 +1,49 @@
 # Core Simulator
 
+## Quick start (Windows)
+
+1. Install **Python 3.10 or newer** from <https://www.python.org/downloads/> and
+   check **Add python.exe to PATH** during setup.
+2. Get the code: `git clone <repository-url>` (or download the ZIP and extract it).
+3. Double-click **`run.bat`** (or run it from a terminal).
+   - First run only: it creates `.venv`, installs the packages, and downloads the
+     ~40 MB English wake-word model. This needs an internet connection and a few
+     minutes. Later runs start immediately.
+   - Choose **H** (hardware simulator) or **A** (tray voice assistant).
+4. When asked, paste your Gemini API key
+   ([get one at Google AI Studio](https://aistudio.google.com/apikey)). It is saved
+   to `.env`; you can also copy `.env.example` to `.env` and fill it in yourself.
+   Leave it empty to run in silent demo mode.
+
+   - It also downloads an ~85 MB Korean wake-word model so you can wake the core by
+     its Korean name too (see "Names and languages"). If that download fails, only
+     the English wake word is used.
+
+Shortcuts: `run.bat hardware`, `run.bat assistant`, or `run.bat setup` (install
+only). Packages are reinstalled automatically when `requirements.txt` changes.
+A working microphone and speaker are needed for voice conversation.
+
+## Project layout
+
+The three ways to use APEX live in their own folders; shared code is in `common/`.
+
+```
+main.py                 entry point (--mode hardware | assistant)
+run.bat                 setup + launcher        start_assistant.vbs   silent tray launcher
+persona.json            name, voice, prompt, eye colours (edit this)
+.env                    API key, Home Assistant, device token (git-ignored)
+
+simulator/              hardware simulator      (3D window + control panel + state machine)
+assistant/              Windows tray voice assistant
+m5echo/                 M5Stack Atom EchoS3R:   device_server.py (PC side) + firmware/ (device side)
+common/                 shared: brain.py (Gemini Live), wakeword.py, home_assistant.py,
+                        persona.py, hal.py, ui_common.py, paths.py
+models/                 wake-word models downloaded by run.bat (git-ignored)
+```
+
+Settings and saved data (`persona.json`, `.env`, `.ha_mcp_oauth.json`, `models/`) stay in the
+repository root, so moving code between folders never moves your configuration.
+
 ## Persona and appearance
 
 Edit [`persona.json`](./persona.json) to change the agent without editing Python:
@@ -17,7 +61,7 @@ overrides the model in `persona.json`.
 
 ## Motor model
 
-The HAL defines ten logical motor channels in `hal.py`: 1 iris size, 2 pupil X,
+The HAL defines ten logical motor channels in `common/hal.py`: 1 iris size, 2 pupil X,
 3 pupil Y, 4 eye-surround panel X, 5 eye-surround panel Y, 6 central-axis
 rotation, 7 lower handle, 8 upper handle, 9 lower eyelid, and 10 upper eyelid. The
 Gemini agent can call `set_motor_position`
@@ -40,7 +84,7 @@ on matching X/Y axes. Motor 6 rotates the eye, inner face plate, eyelids, and
 gimbal together around Y, while excluding the eye-surround panel, side shells,
 and handles.
 
-The simulator loads the STEP-derived `assets/personality_core_mk_iii.glb` as
+The simulator loads the STEP-derived `simulator/assets/personality_core_mk_iii.glb` as
 the 3D assembly. Drag over the model to orbit and use the mouse wheel to zoom.
 Each motor target is shown in the panel and drives its assigned assembly
 component. The CAD file does not define simulator joint constraints, so motion
@@ -59,6 +103,43 @@ panel X/Y targets ±12 mm, central rotation ±12° before the clearance envelope
 upper/lower handle assemblies pivot together around their modeled X-axis
 bearing lines through ±18°; upper lid up to 32 mm and lower lid up to 16 mm.
 These are visualization ranges, not calibrated hardware limits.
+
+## M5Stack Atom EchoS3R as microphone and speaker
+
+An **Atom EchoS3R** (M5 now sells it as *Atom VoiceS3R*) can be the microphone and speaker
+of APEX over Wi-Fi. The PC still does wake-word detection and talks to Gemini; the device
+streams its microphone to the PC and plays the reply. It works in both the simulator and the
+assistant mode, and the PC's own microphone and speaker are used again whenever the device
+is disconnected.
+
+1. On the PC, choose a secret and put it in `.env`: `APEX_DEVICE_TOKEN=<random text>`.
+   The device server listens on port `8766` (`APEX_DEVICE_PORT` to change it) **only when a
+   token is set**, and rejects devices that do not present it. Allow the port in the Windows
+   firewall for your private network when asked. Traffic is plain WebSocket on your LAN, so use
+   a trusted network.
+2. Flash the firmware in [`m5echo/firmware/echos3r`](m5echo/firmware/echos3r) (PlatformIO): copy
+   `include/config.h.example` to `include/config.h`, fill in Wi-Fi, the PC's LAN IP and the same
+   token, then run `pio run -t upload`. Hold the side button for 3 seconds (green LED) for
+   download mode if the board is not detected.
+3. Start APEX. The status line shows "M5 장치 연결됨". Say the wake word near the device.
+   Press the button briefly to wake without the wake word, and hold it to stop a reply.
+
+The EchoS3R cannot record and play at the same moment, so the device listens until a reply
+arrives, plays it, then listens again; you cannot interrupt by voice while it speaks (hold the
+button instead). The device keeps streaming its microphone to the PC while connected; audio is
+sent to Gemini only after the wake word, exactly like the PC microphone. The AtomS3R + Echo Base
+combination uses different pins and is not covered by this firmware.
+
+## Names and languages
+
+`agent.name` (APEX) is the primary name and the English wake word. `agent.korean_name`
+(default 춘식) is a second name: saying "춘식", "춘식아" or "춘식이" wakes the core, and from then on it
+answers in Korean until you call it APEX again. The English wake word is not sent to
+Gemini; the Korean name is, so Gemini hears it and switches language. Korean wake
+detection runs locally with `models/vosk-model-small-ko-0.22` (override with
+`APEX_KO_MODEL_PATH`); it listens only for the name plus common Korean filler words, so
+unusual speech can still be misheard as the name or the name missed. Remove
+`agent.korean_name` from `persona.json` to turn the Korean name off.
 
 Wake detection accepts finalized wake-word results, ignores speaker playback
 in half-duplex mode, and removes the wake word itself from audio sent to Gemini.
@@ -124,6 +205,22 @@ ignored `.ha_mcp_oauth.json` file.
 
 On connection, APEX reads Home Assistant's Assist context snapshot and includes
 the exposed entity names, areas, and connection-time states in the model context.
+
+### Staying signed in: long-lived access token (recommended)
+
+OAuth access tokens expire after 30 minutes, and APEX has to sign in again in the
+browser after a restart. To avoid that, create a **long-lived access token** in Home
+Assistant (**Profile > Security > Long-lived access tokens**) and paste it into the
+**장기 액세스 토큰** field of the Home Assistant page (`H` key in the simulator), or
+put it in `.env` as `HA_MCP_TOKEN=...`. With a token APEX connects directly: no
+browser login, no `apex-mcp-client.json`, no callback port, and plain `http://`
+addresses work. The token is valid for 10 years and works in assistant mode too.
+If it is deleted or mistyped, APEX shows "장기 액세스 토큰이 거부되었습니다". Treat
+the token like a password: it is stored only in the ignored `.env` file and gives
+full access to your Home Assistant account. **로그인 정보 삭제** removes it.
+Without a token APEX falls back to the OAuth flow below.
+
+### OAuth login (without a token)
 
 Home Assistant uses OAuth Client ID Metadata Documents instead of dynamic
 client registration. Copy `ha_oauth_client_metadata.json.example` to your Home

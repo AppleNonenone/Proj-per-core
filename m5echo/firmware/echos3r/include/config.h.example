@@ -1,0 +1,15 @@
+// Copy this file to config.h and fill it in. config.h is git-ignored (it holds secrets).
+#pragma once
+
+#define WIFI_SSID      "your-wifi-name"
+#define WIFI_PASSWORD  "your-wifi-password"
+
+// The PC running APEX (see its LAN IP with `ipconfig`) and the port APEX_DEVICE_PORT (default 8766).
+#define APEX_HOST      "192.168.0.10"
+#define APEX_PORT      8766
+
+// Must equal APEX_DEVICE_TOKEN in the PC's .env.
+#define APEX_TOKEN     "change-me"
+
+#define SPEAKER_VOLUME 200   // 0-255
+#define MIC_GAIN       1.0f  // software gain on top of M5Unified's mic magnification (raise if you are not heard)

@@ -11,9 +11,7 @@ from mcp.client.auth import TokenStorage
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 
-ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-OAUTH_TOKEN_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), ".ha_mcp_oauth.json")
+from common.paths import ENV_PATH, OAUTH_TOKEN_PATH
 CALLBACK_HOST = "127.0.0.1"
 CALLBACK_PORT = 8765
 CALLBACK_PATH = "/oauth/callback"
@@ -81,6 +79,12 @@ def save_config(url):
             raise ValueError("MCP URL에 공백을 사용할 수 없습니다.")
         url = _default_mcp_endpoint(url)
 
+    _set_env_value("HA_MCP_URL", url)
+    return url
+
+
+def _set_env_value(name, value):
+    """.env 의 NAME=value 줄을 갱신한다. value 가 비어 있고 remove_if_empty 면 줄을 삭제."""
     existing = []
     if os.path.exists(ENV_PATH):
         with open(ENV_PATH, encoding="utf-8") as file:
@@ -88,20 +92,17 @@ def save_config(url):
     output = []
     written = False
     for line in existing:
-        name, separator, _ = line.partition("=")
-        key = name.strip()
-        if separator and key == "HA_MCP_URL":
-            if not written:
-                output.append(f"HA_MCP_URL={url}\n")
+        key, separator, _ = line.partition("=")
+        if separator and key.strip() == name:
+            if not written and value:
+                output.append(f"{name}={value}\n")
                 written = True
-        elif separator and key == "HA_MCP_TOKEN":
-            continue
         else:
             output.append(line)
-    if not written:
+    if not written and (value or name == "HA_MCP_URL"):
         if output and not output[-1].endswith(("\n", "\r")):
             output[-1] += "\n"
-        output.append(f"HA_MCP_URL={url}\n")
+        output.append(f"{name}={value}\n")
 
     temporary_path = ENV_PATH + ".tmp"
     try:
@@ -111,11 +112,35 @@ def save_config(url):
     finally:
         if os.path.exists(temporary_path):
             os.remove(temporary_path)
-    return url
+
+
+def load_token():
+    """장기 액세스 토큰 (환경변수 > .env). 없으면 빈 문자열 = OAuth 사용."""
+    value = os.getenv("HA_MCP_TOKEN")
+    if value:
+        return value.strip()
+    if not os.path.exists(ENV_PATH):
+        return ""
+    with open(ENV_PATH, encoding="utf-8") as file:
+        for line in file:
+            if line.startswith("HA_MCP_TOKEN="):
+                return line.split("=", 1)[1].strip().strip("\"'")
+    return ""
+
+
+def save_token(token):
+    token = token.strip()
+    if any(char.isspace() for char in token):
+        raise ValueError("토큰에 공백을 사용할 수 없습니다.")
+    _set_env_value("HA_MCP_TOKEN", token)
+    return token
 
 
 def clear_oauth_credentials():
+    """OAuth 토큰 파일과 저장된 장기 액세스 토큰을 모두 삭제한다."""
     OAuthTokenStorage().clear()
+    if os.path.exists(ENV_PATH):
+        _set_env_value("HA_MCP_TOKEN", "")
 
 
 def _gemini_schema(schema, require_object=False):
@@ -316,26 +341,33 @@ class HomeAssistantMCP:
         from mcp.client.streamable_http import streamable_http_client
         from mcp.shared.auth import OAuthClientMetadata
 
-        client_metadata_url = _client_metadata_endpoint(self.url)
-        await self.oauth_callback.start()
-        oauth = OAuthClientProvider(
-            server_url=self.url,
-            client_metadata=OAuthClientMetadata(
-                client_name="APEX Home Assistant",
-                redirect_uris=[self.oauth_callback.redirect_uri],
-                grant_types=["authorization_code", "refresh_token"],
-                response_types=["code"],
-            ),
-            storage=self.token_storage,
-            redirect_handler=self.oauth_callback.redirect_handler,
-            callback_handler=self.oauth_callback.callback_handler,
-            client_metadata_url=client_metadata_url,
-        )
+        token = load_token()
+        oauth = None
+        if not token:
+            client_metadata_url = _client_metadata_endpoint(self.url)
+            await self.oauth_callback.start()
+            oauth = OAuthClientProvider(
+                server_url=self.url,
+                client_metadata=OAuthClientMetadata(
+                    client_name="APEX Home Assistant",
+                    redirect_uris=[self.oauth_callback.redirect_uri],
+                    grant_types=["authorization_code", "refresh_token"],
+                    response_types=["code"],
+                ),
+                storage=self.token_storage,
+                redirect_handler=self.oauth_callback.redirect_handler,
+                callback_handler=self.oauth_callback.callback_handler,
+                client_metadata_url=client_metadata_url,
+            )
+        else:
+            self.on_status("장기 액세스 토큰으로 연결합니다 (OAuth 로그인 없음).")
+            await self._check_token(token)
         self._stack = AsyncExitStack()
         await self._stack.__aenter__()
         try:
             http_client = httpx.AsyncClient(
                 auth=oauth,
+                headers=({"Authorization": f"Bearer {token}"} if token else None),
                 timeout=httpx.Timeout(30.0, read=300.0),
             )
             http_client = await self._stack.enter_async_context(http_client)
@@ -350,6 +382,24 @@ class HomeAssistantMCP:
         except Exception:
             await self.close()
             raise
+
+    async def _check_token(self, token):
+        """MCP 연결 전에 토큰을 검사한다.
+
+        거부된 토큰으로 MCP 세션을 열면 SDK 가 초기화 중에 CancelledError 로 멈춰
+        연결 루프 전체가 종료될 수 있으므로, 먼저 REST 엔드포인트로 확인한다.
+        """
+        import httpx
+
+        parts = urlsplit(self.url)
+        base = f"{parts.scheme}://{parts.netloc}"
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"{base}/api/", headers={"Authorization": f"Bearer {token}"})
+        if response.status_code in (401, 403):
+            raise RuntimeError(
+                "장기 액세스 토큰이 거부되었습니다(만료/삭제/오타). "
+                "H 패널에서 새 토큰을 입력하세요.")
 
     async def _load_initial_context(self):
         try:

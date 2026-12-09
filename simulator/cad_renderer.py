@@ -11,7 +11,7 @@ import pygame
 from OpenGL import GL
 from OpenGL.GLU import gluPerspective
 
-from hal import MOTOR_ID_BY_ROLE
+from common.hal import MOTOR_ID_BY_ROLE
 
 
 _UPPER_HANDLE_NODES = {
