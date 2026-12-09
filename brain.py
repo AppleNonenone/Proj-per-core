@@ -4,7 +4,7 @@
 
 인터페이스(둘 다 동일): start(), set_listening(bool), poll(dt)->이벤트 리스트,
 is_playing, level(0~1, 출력 음량), close()
-이벤트: ("speech_start",) ("speech_end",) ("audio_start", 지연초) ("turn_done",)
+이벤트: ("speech_start",) ("speech_end",) ("speech_cancel",) ("audio_start", 지연초) ("turn_done",)
         ("text", "user"|"core", str) ("tool", name, args) ("status"|"error", str)
 """
 import asyncio, collections, os, queue, threading, time
@@ -20,6 +20,9 @@ LIVE_MODEL_CANDIDATES = (
 )
 LIVE_API_VERSION = "v1beta"
 VOICE_START_BLOCKS = 3
+MIN_SPEECH_BLOCKS = 8        # 이보다 짧은 소리(약 0.26초)는 잡음/잔향으로 보고 무시
+PLAYBACK_MUTE_SECONDS = 0.6  # 스피커 출력 직후 마이크 무시 시간 (에코/잔향 방지)
+HA_TOOL_TIMEOUT = 20  # Home Assistant 도구 호출 최대 대기(초)
 _UNSET_AUDIO_DEVICE = object()
 
 
@@ -97,6 +100,7 @@ class GeminiLiveBrain:
         self._loop, self._mic_q = None, None
         self._in_speech, self._last_voice, self._turn_audio = False, 0.0, False
         self._voice_streak = 0
+        self._voiced_blocks = 0
         self._ignore_mic_until = 0.0
         self.level, self.mic_level = 0.0, 0.0
         self.input_device, self.output_device = None, None
@@ -146,7 +150,7 @@ class GeminiLiveBrain:
             except queue.Empty: return out
 
     def start(self):
-        model_path = os.getenv("WHEATLEY_MODEL_PATH") or os.path.join(
+        model_path = os.getenv("APEX_MODEL_PATH") or os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "models", "vosk-model-small-en-us-0.15")
         try:
@@ -282,12 +286,14 @@ class GeminiLiveBrain:
         if rms > self.vad_thr:
             self._last_voice = now
             if self._in_speech:
+                self._voiced_blocks += 1
                 self._loop.call_soon_threadsafe(self._enqueue, data)
             else:
                 self._voice_streak += 1
                 if self._voice_streak >= VOICE_START_BLOCKS:
                     self._voice_streak = 0
                     self._in_speech = True
+                    self._voiced_blocks = VOICE_START_BLOCKS
                     self.events.put(("speech_start",))
                     with self._pre_roll_lock:
                         recent_audio = list(self._pre_roll)[-6:]
@@ -299,8 +305,12 @@ class GeminiLiveBrain:
             self._loop.call_soon_threadsafe(self._enqueue, data)
             if now - self._last_voice > 0.8:
                 self._in_speech = False
-                self.events.put(("speech_end",))
-                self._loop.call_soon_threadsafe(self._enqueue_audio_end)
+                if self._voiced_blocks < MIN_SPEECH_BLOCKS:
+                    # 너무 짧은 소리: 발화가 아니므로 응답을 기다리지 않는다.
+                    self.events.put(("speech_cancel",))
+                else:
+                    self.events.put(("speech_end",))
+                    self._loop.call_soon_threadsafe(self._enqueue_audio_end)
         else:
             self._voice_streak = 0
 
@@ -333,6 +343,7 @@ class GeminiLiveBrain:
                 voiced_streak = 0
         self._listening = True
         self._in_speech = has_followup_speech
+        self._voiced_blocks = MIN_SPEECH_BLOCKS if has_followup_speech else 0
         self._voice_streak = 0
         if self._in_speech:
             self._last_voice = last_voice
@@ -359,7 +370,7 @@ class GeminiLiveBrain:
         with self._lock:
             chunk = bytes(self._play[:n]); del self._play[:n]
         if chunk:
-            self._ignore_mic_until = time.monotonic() + 0.25
+            self._ignore_mic_until = time.monotonic() + PLAYBACK_MUTE_SECONDS
         outdata[:len(chunk)] = chunk
         if len(chunk) < n:
             outdata[len(chunk):] = b"\x00" * (n - len(chunk))
@@ -506,8 +517,9 @@ class GeminiLiveBrain:
                             self.events.put((
                                 "ha_status", f"Home Assistant 도구 실행: {remote_name}", False))
                             try:
-                                response = await ha_client.call_tool(
-                                    remote_name, arguments)
+                                response = await asyncio.wait_for(
+                                    ha_client.call_tool(remote_name, arguments),
+                                    timeout=HA_TOOL_TIMEOUT)
                                 if "error" in response:
                                     self.events.put((
                                         "ha_status",
@@ -515,9 +527,11 @@ class GeminiLiveBrain:
                                         True,
                                     ))
                             except Exception as e:
-                                response = {"error": str(e)}
+                                detail = ("시간 초과" if isinstance(
+                                    e, asyncio.TimeoutError) else str(e))
+                                response = {"error": detail}
                                 self.events.put((
-                                    "ha_status", f"MCP 도구 실행 실패: {e}", True))
+                                    "ha_status", f"MCP 도구 실행 실패: {detail}", True))
                         else:
                             self.events.put(("tool", tool_name, arguments))
                             response = {"result": "ok"}

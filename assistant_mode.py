@@ -1,34 +1,26 @@
-"""Windows tray assistant with a compact voice-and-text chat window."""
+"""Windows tray assistant with a compact voice window."""
 import queue
 import time
 from pathlib import Path
 
 
-def _load_aperture_image(size, color):
-    from PIL import Image, ImageChops
-
-    image_path = Path(__file__).resolve().parent / "assets" / "aperture_eye.png"
-    with Image.open(image_path) as source:
-        image = source.convert("RGBA").resize(
-            (size, size), Image.Resampling.LANCZOS)
-    ink = image.convert("L").point(
-        lambda value: min(255, max(0, 230 - value) * 255 // 210))
-    ink = ImageChops.multiply(ink, image.getchannel("A"))
-    overlay = Image.new("RGBA", image.size, color)
-    overlay.putalpha(ink)
-    image.alpha_composite(overlay)
-    return image
+from ui_common import (
+    apply_dark_styles, hex_color, readable_color, list_audio_devices as _list_audio_devices,
+    load_aperture_image as _load_aperture_image,
+)
 
 
 class AssistantApp:
     WIDTH, HEIGHT = 370, 460
-    AVATAR_COLORS = {
-        "idle": "#64748b",
-        "listen": "#5eead4",
-        "think": "#facc15",
-        "speak": "#c4b5fd",
-        "error": "#fb7185",
+    THINK_TIMEOUT = 30.0      # 응답 대기 중 아무 신호가 없을 때 포기하는 시간(초)
+    TOOL_IDLE_TIMEOUT = 6.0   # 도구 실행 후 추가 응답이 없으면 완료로 보는 시간(초)
+    ERROR_COLOR = (251, 113, 133)
+    # 아바타 상태 -> persona.json eye_colors 키 (H 모드 눈 색과 동일한 색 체계)
+    STATE_EYE_KEY = {
+        "idle": "sleep", "wake": "wake", "listen": "listen",
+        "think": "think", "speak": "speak",
     }
+    WAKE_FLASH_SECONDS = 0.9
 
     def __init__(self, brain, persona):
         import tkinter as tk
@@ -36,6 +28,7 @@ class AssistantApp:
         import pystray
 
         self.tk = tk
+        self.settings_open = False
         self.brain = brain
         self.persona = persona
         self.ui_events = queue.Queue()
@@ -44,6 +37,10 @@ class AssistantApp:
         self.response_complete = False
         self.output_audio_pending = False
         self.avatar_state = "idle"
+        self.custom_color = None   # set_eye_color 도구로 지정된 색 (listen/speak에 적용)
+        self.wake_at = 0.0
+        self.last_activity = time.monotonic()
+        self.tool_done_pending = False
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -101,11 +98,7 @@ class AssistantApp:
             bg="#0b1220", fg="#e5e7eb", insertbackground="#e5e7eb",
             relief="flat", padx=12, pady=10, font=("Segoe UI", 10),
         )
-        self.chat.vbar.configure(
-            bg="#334155", activebackground="#475569",
-            troughcolor="#0b1220", borderwidth=0, highlightthickness=0,
-            relief="flat", width=9,
-        )
+        self.chat.vbar.pack_forget()  # 스크롤 바 숨김 (마우스 휠 스크롤은 유지)
         self.chat.frame.configure(
             bg="#0b1220", borderwidth=0, highlightthickness=0, relief="flat")
         self.chat.pack(fill="both", expand=True, padx=10, pady=(10, 8))
@@ -119,19 +112,109 @@ class AssistantApp:
         self.chat.tag_configure("tool", foreground="#fcd34d")
         self.chat.tag_configure("home_assistant", foreground="#86efac")
 
-        footer = tk.Frame(self.root, bg="#111827", padx=10, pady=8)
-        footer.pack(fill="x")
-        self.entry = tk.Entry(
-            footer, bg="#1f2937", fg="#f9fafb", insertbackground="#f9fafb",
-            relief="flat", font=("Segoe UI", 10),
+        self.footer = tk.Frame(self.root, bg="#111827", padx=10, pady=8)
+        self.footer.pack(fill="x")
+        self.settings_button = tk.Button(
+            self.footer, text="\u2699", command=self._toggle_settings,
+            fg="#cbd5e1", bg="#263248", activebackground="#334155",
+            activeforeground="#e5e7eb", relief="flat",
+            font=("Segoe UI Symbol", 13), width=3, pady=0,
         )
-        self.entry.pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 8))
-        self.entry.bind("<Return>", self._send_text)
-        tk.Button(
-            footer, text="전송", command=self._send_text, fg="#07131c",
-            bg="#5eead4", activebackground="#99f6e4", relief="flat",
-            font=("Segoe UI", 9, "bold"), padx=12, pady=6,
-        ).pack(side="right")
+        self.settings_button.pack(side="right")
+        self._build_settings_page()
+
+    def _build_settings_page(self):
+        from tkinter import ttk
+
+        tk = self.tk
+        apply_dark_styles(self.root)
+
+        self.settings_page = tk.Frame(self.root, bg="#0b1220", padx=14, pady=12)
+        tk.Label(
+            self.settings_page, text="설정", fg="#e5e7eb", bg="#0b1220",
+            font=("Segoe UI", 12, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+        self.model_box = self._settings_row(
+            ttk, "Gemini Live 모델", self._on_model_selected)
+        self.input_box = self._settings_row(
+            ttk, "입력 장치 (마이크)", self._on_input_selected)
+        self.output_box = self._settings_row(
+            ttk, "출력 장치 (스피커)", self._on_output_selected)
+        self.model_values, self.input_devices, self.output_devices = [], [], []
+
+    def _settings_row(self, ttk, label, handler):
+        self.tk.Label(
+            self.settings_page, text=label, fg="#94a3b8", bg="#0b1220",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(8, 2))
+        box = ttk.Combobox(
+            self.settings_page, state="readonly", style="Apex.TCombobox")
+        box.pack(fill="x")
+        box.bind("<<ComboboxSelected>>", lambda _e: handler(box.current()))
+        return box
+
+    def _toggle_settings(self):
+        if self.settings_open:
+            self._close_settings()
+        else:
+            self._open_settings()
+
+    def _open_settings(self):
+        models = list(self.brain.available_models)
+        if self.brain.model not in models:
+            models.insert(0, self.brain.model)
+        self.model_values = models
+        self.input_devices = _list_audio_devices("input")
+        self.output_devices = _list_audio_devices("output")
+
+        def position(devices, current):
+            for i, (_label, index) in enumerate(devices):
+                if index == current:
+                    return i
+            return 0
+
+        self.model_box.configure(values=models)
+        self.model_box.current(models.index(self.brain.model))
+        self.input_box.configure(values=[d[0] for d in self.input_devices])
+        self.input_box.current(
+            position(self.input_devices, self.brain.input_device))
+        self.output_box.configure(values=[d[0] for d in self.output_devices])
+        self.output_box.current(
+            position(self.output_devices, self.brain.output_device))
+
+        self.chat.pack_forget()
+        self.settings_page.pack(
+            fill="both", expand=True, padx=10, pady=(10, 8), before=self.footer)
+        self.settings_button.configure(text="\u2190")
+        self.settings_open = True
+
+    def _close_settings(self):
+        self.settings_page.pack_forget()
+        self.chat.pack(
+            fill="both", expand=True, padx=10, pady=(10, 8), before=self.footer)
+        self.settings_button.configure(text="\u2699")
+        self.settings_open = False
+
+    def _on_model_selected(self, i):
+        self._apply_model(self.model_values[i])
+
+    def _on_input_selected(self, i):
+        self._apply_device("input", self.input_devices[i][1])
+
+    def _on_output_selected(self, i):
+        self._apply_device("output", self.output_devices[i][1])
+
+    def _apply_model(self, model):
+        self.brain.set_model(model)
+        self._set_status(f"Live 모델 변경 중: {model}"[:42])
+
+    def _apply_device(self, direction, device_index):
+        if direction == "input":
+            self.brain.set_audio_devices(input_device=device_index)
+        else:
+            self.brain.set_audio_devices(output_device=device_index)
+        self._set_status("입력 장치를 변경했습니다." if direction == "input"
+                         else "출력 장치를 변경했습니다.")
 
     @staticmethod
     def _make_tray_image(color):
@@ -159,27 +242,9 @@ class AssistantApp:
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
-        self.entry.focus_set()
 
     def hide(self):
         self.root.withdraw()
-
-    def _send_text(self, event=None):
-        del event
-        text = self.entry.get().strip()
-        if not text:
-            return "break"
-        self.entry.delete(0, "end")
-        self._append_message("나", text, "user")
-        try:
-            self.brain.send_text(text)
-        except (RuntimeError, ValueError) as error:
-            self._append_message("안내", str(error), "system")
-        else:
-            self.awaiting_response = True
-            self.response_complete = False
-            self._set_status("응답을 준비하고 있어요", "think")
-        return "break"
 
     def _append_message(self, speaker, message, tag):
         self.chat.configure(state="normal")
@@ -191,9 +256,10 @@ class AssistantApp:
         self.chat.see("end")
 
     def _set_status(self, message, state=None):
-        self.status.configure(text=message)
+        self.status.configure(text=message, fg=self._avatar_color())
         if state is not None:
             self.avatar_state = state
+            self.status.configure(fg=self._avatar_color())
             self._draw_avatar()
             if hasattr(self, "tray"):
                 self.tray.icon = self._make_tray_image(
@@ -202,8 +268,14 @@ class AssistantApp:
             self.tray.title = f"APEX - {message}"
 
     def _avatar_color(self):
-        return self.AVATAR_COLORS.get(
-            self.avatar_state, self.AVATAR_COLORS["idle"])
+        if self.avatar_state == "error":
+            rgb = self.ERROR_COLOR
+        else:
+            key = self.STATE_EYE_KEY.get(self.avatar_state, "sleep")
+            rgb = self.persona.eye_colors[key]
+            if self.custom_color and key in ("listen", "speak"):
+                rgb = self.custom_color
+        return hex_color(readable_color(rgb))
 
     def _sleep_status(self):
         return f"수면 모드 · '{self.persona.wake_word}' 호출 대기"
@@ -218,6 +290,7 @@ class AssistantApp:
         )
 
     def _finish_response(self):
+        self.tool_done_pending = False
         self.awaiting_response = False
         self.response_complete = False
         self.output_audio_pending = False
@@ -231,17 +304,28 @@ class AssistantApp:
 
     def _handle_brain_event(self, event):
         kind = event[0]
+        if kind in ("speech_start", "speech_end", "audio_start", "text",
+                    "tool", "tool_result", "turn_done"):
+            self.last_activity = time.monotonic()
+        if kind in ("speech_start", "speech_end"):
+            self.tool_done_pending = False
         if kind == "wake_word":
             self.brain.set_listening(True)
             self.listening_until = time.monotonic() + self.persona.listen_timeout_seconds
             self.awaiting_response = False
             self.response_complete = False
-            self._set_status("호출어 인식 · 말씀해 주세요", "listen")
+            self.wake_at = time.monotonic()
+            self._set_status("호출어 인식 · 말씀해 주세요", "wake")
         elif kind == "speech_start":
             self.awaiting_response = False
             self.response_complete = False
             self.listening_until = None
             self._set_status("음성 입력 인식 중", "listen")
+        elif kind == "speech_cancel":
+            # 잡음/잔향이었음: 응답을 기다리지 않고 대기 타이머를 다시 시작
+            self.listening_until = (
+                time.monotonic() + self.persona.listen_timeout_seconds)
+            self._set_status("마이크 대기 중 · 이어서 말씀해도 돼요", "listen")
         elif kind == "speech_end":
             self.awaiting_response = True
             self.response_complete = False
@@ -265,8 +349,14 @@ class AssistantApp:
                 self._append_message("나", message, "user")
             else:
                 self._append_message(self.persona.name, message, "assistant")
+        elif kind == "tool":
+            if event[1] == "set_eye_color" and isinstance(event[2], dict):
+                self.custom_color = self.persona.named_eye_colors.get(
+                    str(event[2].get("color", "")).lower(), self.custom_color)
+                self._set_status(self.status.cget("text"), self.avatar_state)
         elif kind == "tool_result":
             name, payload = event[1], event[2]
+            self.tool_done_pending = True
             if isinstance(payload, dict) and "result" in payload:
                 self._append_message(
                     "완료", f"{str(name).replace('_', ' ')} 완료", "tool")
@@ -295,6 +385,25 @@ class AssistantApp:
             if kind == "error":
                 self._append_message("안내", event[1], "system")
 
+    def _check_stalled_response(self):
+        """응답 대기('생각 중') 상태가 끝나지 않는 경우를 정리한다.
+
+        - 도구(예: Home Assistant)를 실행했는데 말 없이 끝난 경우:
+          turn_done 이 오지 않아도 TOOL_IDLE_TIMEOUT 뒤 완료로 처리.
+        - 그 외 아무 신호도 없는 경우: THINK_TIMEOUT 뒤 오류로 처리.
+        """
+        if (not self.awaiting_response or self.output_audio_pending
+                or self.brain.is_playing):
+            return
+        idle = time.monotonic() - self.last_activity
+        if self.tool_done_pending and idle > self.TOOL_IDLE_TIMEOUT:
+            self._finish_response()
+        elif idle > self.THINK_TIMEOUT:
+            self._finish_response()
+            self._set_status("응답이 없어 대기 상태로 돌아갑니다", "error")
+            self._append_message(
+                "안내", "Gemini 응답이 없어 대기 상태로 돌아갔습니다.", "system")
+
     def _poll(self):
         while True:
             try:
@@ -310,6 +419,10 @@ class AssistantApp:
         for event in self.brain.poll(0.1):
             self._handle_brain_event(event)
 
+        if (self.avatar_state == "wake"
+                and time.monotonic() - self.wake_at > self.WAKE_FLASH_SECONDS):
+            self._set_status(self.status.cget("text"), "listen")
+        self._check_stalled_response()
         if self.output_audio_pending and not self.brain.is_playing:
             self.output_audio_pending = False
         if (self.response_complete and not self.output_audio_pending

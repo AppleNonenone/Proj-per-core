@@ -1,8 +1,12 @@
-import argparse, math, random
+import argparse, math, random, time
 from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE
 from brain import GeminiLiveBrain, make_brain
 from home_assistant import clear_oauth_credentials, load_config, save_config
 from persona import load_persona
+
+
+THINK_TIMEOUT = 30.0      # THINK 중 아무 신호가 없을 때 포기하는 시간(초)
+TOOL_IDLE_TIMEOUT = 6.0   # 도구 실행 후 추가 응답이 없으면 끝난 것으로 보는 시간(초)
 
 
 class Core:
@@ -13,16 +17,31 @@ class Core:
         self.motor_overrides = {}
         self.motion_t = 0.0
         self._pending_speech_end = False
+        self.last_activity = time.monotonic()
+        self.tool_done = False
         self.goto("SLEEP")
 
     def goto(self, s):
         if s in ("SLEEP", "WAKE"):
             self._pending_speech_end = False
         self.state, self.t, self.blinked, self.turn_done = s, 0.0, False, False
+        self.tool_done = False
+        self.last_activity = time.monotonic()
         self.next_blink = random.uniform(3, 6)
         print("[state]", s)
+        self.p.set_status(self._state_status(s))
         if s == "LISTEN": self.brain.set_listening(True)
         if s == "SLEEP": self.brain.set_listening(False)
+
+    def _state_status(self, state):
+        """상태가 바뀔 때마다 표시할 기본 문구 (이후 이벤트가 더 구체적인 문구로 덮어쓴다)."""
+        return {
+            "SLEEP": f"수면 중 · '{self.persona.wake_word}' 호출 대기",
+            "WAKE": "호출어 인식됨: 이어서 말씀하세요",
+            "LISTEN": "듣는 중 · 말씀하세요",
+            "THINK": "Gemini 응답 대기 중",
+            "SPEAK": "Gemini 음성 응답 재생 중",
+        }[state]
 
     def eye(self, openness, color):
         self.p.set_eye(openness, color)
@@ -89,6 +108,13 @@ class Core:
 
     def handle(self, ev):
         k = ev[0]
+        if k in ("speech_start", "speech_end", "audio_start", "text",
+                 "tool", "tool_result", "turn_done"):
+            self.last_activity = time.monotonic()
+        if k == "tool_result":
+            self.tool_done = True
+        elif k in ("speech_start", "speech_end"):
+            self.tool_done = False
         if k == "wake_word" and self.state == "SLEEP":
             print("[wake word]", ev[1])
             self.goto("WAKE")
@@ -96,6 +122,9 @@ class Core:
         elif k == "speech_start" and self.state == "LISTEN":
             self.t = 0.0
             self.p.set_status("음성 입력 감지됨: Gemini로 전송 중")
+        elif k == "speech_cancel" and self.state == "LISTEN":
+            self.t = 0.0
+            self.p.set_status(self._state_status("LISTEN"))
         elif k == "speech_end" and self.state == "LISTEN":
             self.goto("THINK")
             self.p.set_status("Gemini 응답 대기 중")
@@ -171,9 +200,16 @@ class Core:
             if t > self.persona.listen_timeout_seconds: self.goto("SLEEP")
         elif s == "THINK":
             self.eye(0.8 + 0.2 * math.sin(t * 8), self.persona.eye_colors["think"])
-            if t > 30:
-                self.p.set_status("Gemini 응답 시간 초과: 다시 말씀해 주세요", error=True)
+            idle = time.monotonic() - self.last_activity
+            if self.turn_done and not self.brain.is_playing:
+                # 음성 없이 턴이 끝남(예: 도구만 실행): SPEAK 없이 LISTEN으로
                 self.goto("LISTEN")
+            elif self.tool_done and idle > TOOL_IDLE_TIMEOUT:
+                # 도구 실행 후 말이 없고 turn_done도 오지 않음: 완료로 처리
+                self.goto("LISTEN")
+            elif idle > THINK_TIMEOUT:
+                self.goto("LISTEN")
+                self.p.set_status("Gemini 응답 시간 초과: 다시 말씀해 주세요", error=True)
         elif s == "SPEAK":
             lv = min(1.0, self.brain.level * 2)
             self.eye(0.75 + 0.25 * lv, self.custom or self.persona.eye_colors["speak"])

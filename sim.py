@@ -1,49 +1,57 @@
-"""pygame simulator: STEP-based core model, GPIO traces, and live audio controls."""
+"""Simulator: pygame/OpenGL 3D window + a separate Tk control panel.
+
+The 3D model lives in its own window. Audio/model selection, meters, Home
+Assistant, virtual GPIO and motor sliders live in a dark Tk panel that shares
+its look with the assistant mode (see ui_common).
+"""
 import collections, math
 from pathlib import Path
 
 import pygame
-from pygame._sdl2.video import Window
 import sounddevice as sd
 
+import ui_common as ui
 from hal import MOTOR_BY_ID, MOTOR_ID_BY_ROLE, MOTOR_MODELS, Platform, PIN_MAP
 from cad_renderer import CadModel
 
-W, H = 1240, 760
+W, H = 720, 760            # 3D window size
+PANEL_WIDTH = 470          # control panel width
 PINS = list(PIN_MAP)
-PANEL_X, PANEL_RIGHT = 560, 1200
-MOTOR_SLIDER_X = PANEL_X + 320
-MOTOR_SLIDER_WIDTH = PANEL_RIGHT - PANEL_X - 390
-MOTOR_SLIDER_Y = 590
-MOTOR_ROW_HEIGHT = 16
+GPIO_ROW = 20
+GPIO_WIDTH = PANEL_WIDTH - 50
+GPIO_LABEL_W, GPIO_VALUE_W = 150, 40
+GPIO_PIN_COLOR, GPIO_MOTOR_COLOR = ui.ACCENT, "#93c5fd"
+HISTORY = 600
 
 
 class SimPlatform(Platform):
     def __init__(self, sleep_color=(40, 50, 90)):
+        import tkinter as tk
+        from tkinter import ttk
+        from pygame._sdl2.video import Window
+
         pygame.init()
         display_info = pygame.display.Info()
         pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
         pygame.display.set_mode((W, H), pygame.OPENGL | pygame.DOUBLEBUF)
-        pygame.display.set_caption(
-            "APEX Hardware  |  [drag]=회전/조절  [wheel]=확대/축소")
+        pygame.display.set_caption("APEX 3D  |  [drag]=회전  [wheel]=확대/축소")
         self.model_window = Window.from_display_module()
-        window_x = max(0, (display_info.current_w - W) // 2)
-        window_y = max(0, (display_info.current_h - H) // 2)
+        total = W + PANEL_WIDTH + 12
+        window_x = max(0, (display_info.current_w - total) // 2)
+        window_y = max(0, (display_info.current_h - H) // 2 - 20)
         self.model_window.position = (window_x, window_y)
-        self.screen = pygame.Surface((W, H), pygame.SRCALPHA, 32)
-        self.model_overlay = pygame.Surface(
-            (W, H), pygame.SRCALPHA, 32)
+        self.overlay = pygame.Surface((W, H), pygame.SRCALPHA, 32)
         self.cad_model = CadModel(
             Path(__file__).parent / "assets" / "personality_core_mk_iii.glb")
         self.dragging_model = False
-        self.dragging_window = None
-        self.dragging_motor = None
         self.last_mouse_position = None
         self.font = pygame.font.SysFont("malgungothic,consolas", 14)
         self.small_font = pygame.font.SysFont("malgungothic,consolas", 12)
         self.clock = pygame.time.Clock()
         self.cur = {p: 0.0 for p in PINS}
-        self.hist = {p: collections.deque(maxlen=600) for p in PINS}
+        self.hist = {p: collections.deque(maxlen=HISTORY) for p in PINS}
+        self.motor_hist = {
+            m.motor_id: collections.deque(maxlen=HISTORY) for m in MOTOR_MODELS}
         self.motor_positions = {
             motor.motor_id: motor.default_position for motor in MOTOR_MODELS
         }
@@ -52,64 +60,309 @@ class SimPlatform(Platform):
         self.col_tgt = tuple(sleep_color)
         self.blink_t = None
         self.mic_level, self.speaker_level = 0.0, 0.0
-        self.status_message, self.status_error = "오디오 장치를 불러오는 중", False
         self.input_devices, self.output_devices = [], []
         self.input_position, self.output_position = 0, 0
         self.live_models, self.model_position = [], 0
         self.device_error = None
-        self.ha_status = "설정하려면 H 키"
-        self.ha_error = False
-        self.ha_config_open = False
-        self.ha_fields = [""]
+        self.dragging_motor = None
+        self._events = []
+        self._syncing = False
+        self._frame = 0
+        self._avatar_color = None
+        self._status_error = False
+
+        self.tk = tk
+        self.root = tk.Tk()
+        self.root.title("APEX Control")
+        self.root.configure(bg=ui.BG)
+        self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", lambda: self._events.append("quit"))
+        ui.apply_dark_styles(self.root)
+        self._build_panel(ttk)
+        self.root.update_idletasks()
+        height = min(self.root.winfo_reqheight(), display_info.current_h - 80)
+        self.root.geometry(
+            f"{PANEL_WIDTH}x{height}+{window_x + W + 12}+{window_y}")
+        self.set_status("오디오 장치를 불러오는 중")
+        self.set_ha_status("설정하려면 H 키")
         self._load_audio_devices()
 
+    # ---------- Tk control panel ----------
+    def _build_panel(self, ttk):
+        tk = self.tk
+        header = tk.Frame(self.root, bg=ui.HEADER, padx=12, pady=10)
+        header.pack(fill="x")
+        self.avatar = tk.Canvas(
+            header, width=60, height=60, bg=ui.HEADER, highlightthickness=0)
+        self.avatar.pack(side="left", padx=(0, 10))
+        tk.Button(
+            header, text="깨우기", command=lambda: self._events.append("wake"),
+            fg=ui.SOFT, bg=ui.BUTTON, activebackground=ui.BUTTON_ACTIVE,
+            activeforeground=ui.TEXT, relief="flat", font=("Segoe UI", 9),
+            padx=10, pady=3,
+        ).pack(side="right", anchor="n")
+        title = tk.Frame(header, bg=ui.HEADER)
+        title.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            title, text="APEX", fg=ui.TEXT, bg=ui.HEADER,
+            font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w", pady=(4, 0))
+        tk.Label(
+            title, text="Hardware Simulator", fg=ui.MUTED, bg=ui.HEADER,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w")
+        self.status_label = tk.Label(
+            title, text="", fg=ui.ACCENT, bg=ui.HEADER, font=("Segoe UI", 9),
+            wraplength=250, justify="left", anchor="w")
+        self.status_label.pack(anchor="w", pady=(2, 0))
+
+        self.body = tk.Frame(self.root, bg=ui.BG, padx=12, pady=8)
+        self.body.pack(fill="both", expand=True)
+        self._build_main(ttk, self.body)
+        self._build_ha_page()
+
+    def _section(self, parent, text):
+        self.tk.Label(
+            parent, text=text, fg=ui.MUTED, bg=ui.BG, font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(8, 2))
+
+    def _selector(self, ttk, parent, label, handler):
+        self._section(parent, label)
+        box = ttk.Combobox(parent, state="readonly", style="Apex.TCombobox")
+        box.pack(fill="x")
+        box.bind("<<ComboboxSelected>>", lambda _e: handler(box.current()))
+        return box
+
+    def _meter(self, parent, label, color):
+        tk = self.tk
+        row = tk.Frame(parent, bg=ui.BG)
+        row.pack(fill="x", pady=(4, 0))
+        tk.Label(
+            row, text=label, fg=ui.SOFT, bg=ui.BG, font=("Segoe UI", 8),
+            width=8, anchor="w",
+        ).pack(side="left")
+        value = tk.Label(
+            row, text="0%", fg=ui.SOFT, bg=ui.BG, font=("Segoe UI", 8), width=5)
+        value.pack(side="right")
+        canvas = tk.Canvas(
+            row, height=10, bg=ui.BUTTON, highlightthickness=0)
+        canvas.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        bar = canvas.create_rectangle(0, 0, 0, 10, fill=color, width=0)
+        return canvas, bar, value
+
+    def _build_main(self, ttk, parent):
+        tk = self.tk
+        self.main_page = tk.Frame(parent, bg=ui.BG)
+        self.main_page.pack(fill="both", expand=True)
+        page = self.main_page
+        self.model_box = self._selector(
+            ttk, page, "Gemini Live 모델", self._on_model_selected)
+        self.input_box = self._selector(
+            ttk, page, "입력 장치 (마이크)", self._on_input_selected)
+        self.output_box = self._selector(
+            ttk, page, "출력 장치 (스피커)", self._on_output_selected)
+
+        self._section(page, "신호 레벨")
+        self.mic_meter = self._meter(page, "마이크", "#5eead4")
+        self.speaker_meter = self._meter(page, "스피커", "#c4b5fd")
+
+        ha_row = tk.Frame(page, bg=ui.BG)
+        ha_row.pack(fill="x", pady=(10, 0))
+        tk.Button(
+            ha_row, text="Home Assistant", command=lambda: self._events.append(
+                ("open_ha_config",)),
+            fg=ui.SOFT, bg=ui.BUTTON, activebackground=ui.BUTTON_ACTIVE,
+            activeforeground=ui.TEXT, relief="flat", font=("Segoe UI", 9),
+            padx=10, pady=3,
+        ).pack(side="left")
+        self.ha_label = tk.Label(
+            ha_row, text="", fg=ui.OK, bg=ui.BG, font=("Segoe UI", 8),
+            wraplength=290, justify="left", anchor="w")
+        self.ha_label.pack(side="left", padx=(8, 0), fill="x", expand=True)
+
+        self.tabs = ttk.Notebook(page, style="Apex.TNotebook")
+        self.tabs.pack(fill="both", expand=True, pady=(12, 0))
+        motor_tab = tk.Frame(self.tabs, bg=ui.PAGE, padx=10, pady=8)
+        gpio_tab = tk.Frame(self.tabs, bg=ui.PAGE, padx=10, pady=8)
+        self.tabs.add(motor_tab, text="모터")
+        self.tabs.add(gpio_tab, text="Virtual GPIO")
+        self._build_motors(ttk, motor_tab)
+        self._build_gpio(gpio_tab)
+
+    def _build_motors(self, ttk, parent):
+        tk = self.tk
+        self.scales, self.motor_values = {}, {}
+        for motor in MOTOR_MODELS:
+            row = tk.Frame(parent, bg=ui.PAGE)
+            row.pack(fill="x", pady=1)
+            tk.Label(
+                row, text=f"{motor.motor_id:02d}  {motor.description}",
+                fg=ui.SOFT, bg=ui.PAGE, font=("Segoe UI", 8), width=22,
+                anchor="w",
+            ).pack(side="left")
+            scale = ttk.Scale(
+                row, from_=0.0, to=1.0, style="Apex.Horizontal.TScale",
+                command=lambda v, mid=motor.motor_id: self._on_slider(mid, v))
+            scale.pack(side="left", fill="x", expand=True, padx=6)
+            scale.bind("<ButtonPress-1>",
+                       lambda _e, mid=motor.motor_id: self._grab(mid))
+            scale.bind("<ButtonRelease-1>", lambda _e: self._grab(None))
+            value = tk.Label(
+                row, text="0.00", fg=ui.TEXT, bg=ui.PAGE,
+                font=("Segoe UI", 8), width=5)
+            value.pack(side="left")
+            self.scales[motor.motor_id] = scale
+            self.motor_values[motor.motor_id] = value
+            self._syncing = True
+            scale.set(self.motor_positions[motor.motor_id])
+            self._syncing = False
+
+    def _build_gpio(self, parent):
+        """모든 가상 핀과 모터 채널을 한 줄씩 파형으로 표시한다."""
+        rows = len(PINS) + len(MOTOR_MODELS)
+        self.gpio_canvas = self.tk.Canvas(
+            parent, width=GPIO_WIDTH, height=GPIO_ROW * rows,
+            bg=ui.PAGE, highlightthickness=0)
+        self.gpio_canvas.pack()
+        self.gpio_items = []     # (key, kind, value_text_id, line_id)
+        entries = (
+            [(pin, "pin", f"{pin} ({PIN_MAP[pin]})", GPIO_PIN_COLOR)
+             for pin in PINS]
+            + [(m.motor_id, "motor", f"M{m.motor_id:02d} {m.description}",
+                GPIO_MOTOR_COLOR) for m in MOTOR_MODELS])
+        for idx, (key, kind, text, color) in enumerate(entries):
+            y = idx * GPIO_ROW
+            self.gpio_canvas.create_line(
+                0, y + GPIO_ROW - 1, GPIO_WIDTH, y + GPIO_ROW - 1,
+                fill=ui.BUTTON)
+            self.gpio_canvas.create_text(
+                0, y + GPIO_ROW // 2, anchor="w", fill=ui.SOFT,
+                font=("Segoe UI", 8), text=text)
+            value = self.gpio_canvas.create_text(
+                GPIO_WIDTH, y + GPIO_ROW // 2, anchor="e", fill=ui.TEXT,
+                font=("Segoe UI", 8), text="0.00")
+            line = self.gpio_canvas.create_line(
+                0, 0, 0, 0, fill=color, width=1)
+            self.gpio_items.append((key, kind, value, line))
+
+    def _build_ha_page(self):
+        tk = self.tk
+        self.ha_page = tk.Frame(self.body, bg=ui.PAGE, padx=14, pady=12)
+        tk.Label(
+            self.ha_page, text="Home Assistant OAuth 연결", fg=ui.TEXT,
+            bg=ui.PAGE, font=("Segoe UI", 12, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            self.ha_page, justify="left", anchor="w", fg=ui.MUTED, bg=ui.PAGE,
+            font=("Segoe UI", 8), wraplength=PANEL_WIDTH - 70,
+            text=("먼저 HA /config/www에 OAuth 메타데이터 파일을 설치하세요 "
+                  "(README 참고).\nDevice Control URL을 사용하세요. 서버 주소만 "
+                  "입력하면 /api/mcp/assist로 보정됩니다."),
+        ).pack(anchor="w", pady=(4, 10))
+        tk.Label(
+            self.ha_page, text="MCP 서버 URL", fg=ui.MUTED, bg=ui.PAGE,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(0, 2))
+        self.ha_entry = tk.Entry(
+            self.ha_page, bg=ui.FIELD, fg="#f9fafb", insertbackground="#f9fafb",
+            relief="flat", font=("Segoe UI", 10))
+        self.ha_entry.pack(fill="x", ipady=8)
+        self.ha_entry.bind("<Return>", lambda _e: self._ha_connect())
+        self.ha_entry.bind("<Escape>", lambda _e: self.close_ha_config())
+        buttons = tk.Frame(self.ha_page, bg=ui.PAGE)
+        buttons.pack(fill="x", pady=(14, 0))
+        tk.Button(
+            buttons, text="OAuth 로그인", command=self._ha_connect,
+            fg="#07131c", bg=ui.ACCENT, activebackground=ui.ACCENT_ACTIVE,
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5,
+        ).pack(side="left")
+        tk.Button(
+            buttons, text="로그인 정보 삭제", command=self._ha_disconnect,
+            fg=ui.SOFT, bg=ui.BUTTON, activebackground=ui.BUTTON_ACTIVE,
+            activeforeground=ui.TEXT, relief="flat", font=("Segoe UI", 9),
+            padx=12, pady=5,
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            buttons, text="닫기", command=self.close_ha_config,
+            fg=ui.SOFT, bg=ui.BUTTON, activebackground=ui.BUTTON_ACTIVE,
+            activeforeground=ui.TEXT, relief="flat", font=("Segoe UI", 9),
+            padx=12, pady=5,
+        ).pack(side="right")
+
+    # ---------- panel callbacks ----------
+    def _on_model_selected(self, i):
+        if 0 <= i < len(self.live_models):
+            self.model_position = i
+            self._events.append(("live_model", self.live_models[i]))
+
+    def _on_input_selected(self, i):
+        if 0 <= i < len(self.input_devices):
+            self.input_position = i
+            self._events.append(
+                ("audio_device", "input", self.input_devices[i][1]))
+
+    def _on_output_selected(self, i):
+        if 0 <= i < len(self.output_devices):
+            self.output_position = i
+            self._events.append(
+                ("audio_device", "output", self.output_devices[i][1]))
+
+    def _grab(self, motor_id):
+        self.dragging_motor = motor_id
+
+    def _on_slider(self, motor_id, value):
+        # 사용자가 직접 잡고 움직인 슬라이더만 수동 조작(override)으로 취급한다.
+        # 프로그램이 값을 갱신할 때 나는 콜백은 무시해야 자동 애니메이션이 유지된다.
+        if self._syncing or self.dragging_motor != motor_id:
+            return
+        position = max(0.0, min(1.0, float(value)))
+        self.set_motor(motor_id, position)
+        self._events.append(("motor_position", motor_id, position))
+
+    def _ha_connect(self):
+        url = self.ha_entry.get()
+        self.close_ha_config()
+        self._events.append(("ha_oauth_connect", url))
+
+    def _ha_disconnect(self):
+        self.close_ha_config()
+        self._events.append(("ha_oauth_disconnect",))
+
+    # ---------- state setters ----------
     def close(self):
+        try:
+            self.root.destroy()
+        except self.tk.TclError:
+            pass
         pygame.quit()
 
     def _load_audio_devices(self):
         try:
-            devices = sd.query_devices()
             defaults = sd.default.device
-            self.input_devices = self._compatible_devices(devices, "input")
-            self.output_devices = self._compatible_devices(devices, "output")
-            self.input_position = self._default_position(self.input_devices, defaults[0])
-            self.output_position = self._default_position(self.output_devices, defaults[1])
+            self.input_devices = ui.list_audio_devices("input", False)
+            self.output_devices = ui.list_audio_devices("output", False)
+            self.input_position = self._default_position(
+                self.input_devices, defaults[0])
+            self.output_position = self._default_position(
+                self.output_devices, defaults[1])
         except sd.PortAudioError as e:
             self.device_error = str(e)
         if not self.input_devices or not self.output_devices:
             self.device_error = self.device_error or "사용 가능한 마이크 또는 스피커가 없습니다."
+        for box, devices, position in (
+                (self.input_box, self.input_devices, self.input_position),
+                (self.output_box, self.output_devices, self.output_position)):
+            box.configure(values=[d[0] for d in devices] or ["사용 가능한 장치 없음"])
+            box.current(position if devices else 0)
         if self.device_error:
             self.set_status(f"오디오 장치 오류: {self.device_error}", error=True)
         else:
             self.set_status("마이크와 스피커를 선택할 수 있습니다.")
 
     @staticmethod
-    def _compatible_devices(devices, direction):
-        compatible = []
-        for index, device in enumerate(devices):
-            channels = device["max_input_channels" if direction == "input" else "max_output_channels"]
-            if channels < 1:
-                continue
-            try:
-                check = sd.check_input_settings if direction == "input" else sd.check_output_settings
-                check(device=index, channels=1,
-                      samplerate=16000 if direction == "input" else 24000,
-                      dtype="int16")
-            except sd.PortAudioError:
-                continue
-            host = sd.query_hostapis(device["hostapi"])["name"]
-            compatible.append({
-                "index": index,
-                "name": device["name"],
-                "host": host,
-                "rate": int(device["default_samplerate"]),
-            })
-        return compatible
-
-    @staticmethod
     def _default_position(devices, default_index):
-        for position, device in enumerate(devices):
-            if device["index"] == default_index:
+        for position, (_label, index) in enumerate(devices):
+            if index == default_index:
                 return position
         return 0
 
@@ -117,13 +370,13 @@ class SimPlatform(Platform):
     def input_device(self):
         if not self.input_devices:
             return None
-        return self.input_devices[self.input_position]["index"]
+        return self.input_devices[self.input_position][1]
 
     @property
     def output_device(self):
         if not self.output_devices:
             return None
-        return self.output_devices[self.output_position]["index"]
+        return self.output_devices[self.output_position][1]
 
     def set_audio_levels(self, mic, speaker):
         self.mic_level = max(0.0, min(1.0, mic))
@@ -135,36 +388,34 @@ class SimPlatform(Platform):
             self.live_models.insert(0, selected)
         if selected in self.live_models:
             self.model_position = self.live_models.index(selected)
+        self.model_box.configure(values=self.live_models)
+        if self.live_models:
+            self.model_box.current(self.model_position)
 
     def set_status(self, message, error=False):
-        self.status_message, self.status_error = message, error
+        self._status_error = error
+        self.status_label.configure(text=message, fg=self._state_text_color())
+
+    def _state_text_color(self):
+        """상태 글자색 = 현재 눈(상태) 색. 오류면 빨강."""
+        if self._status_error:
+            return ui.ERROR
+        return ui.hex_color(ui.readable_color(self.col_tgt))
 
     def set_ha_status(self, message, error=False):
-        self.ha_status, self.ha_error = message, error
+        self.ha_label.configure(
+            text=message[:90], fg=ui.ERROR if error else ui.OK)
 
     def open_ha_config(self, url):
-        self.ha_fields = [url]
-        self.ha_config_open = True
-        pygame.key.start_text_input()
+        self.main_page.pack_forget()
+        self.ha_page.pack(fill="both", expand=True)
+        self.ha_entry.delete(0, "end")
+        self.ha_entry.insert(0, url or "")
+        self.ha_entry.focus_set()
 
     def close_ha_config(self):
-        self.ha_config_open = False
-        pygame.key.stop_text_input()
-
-    def _cycle_device(self, direction, delta):
-        devices = self.input_devices if direction == "input" else self.output_devices
-        if not devices:
-            return None
-        attr = "input_position" if direction == "input" else "output_position"
-        position = (getattr(self, attr) + delta) % len(devices)
-        setattr(self, attr, position)
-        return direction, devices[position]["index"]
-
-    def _cycle_model(self, delta):
-        if not self.live_models:
-            return None
-        self.model_position = (self.model_position + delta) % len(self.live_models)
-        return "live_model", self.live_models[self.model_position]
+        self.ha_page.pack_forget()
+        self.main_page.pack(fill="both", expand=True)
 
     def write_pin(self, name, value):
         self.cur[name] = float(value)
@@ -176,22 +427,6 @@ class SimPlatform(Platform):
             raise ValueError("Motor position must be between 0.0 and 1.0")
         self.motor_positions[motor_id] = float(position)
 
-    def _motor_slider_at(self, position):
-        x, y = position
-        if not (MOTOR_SLIDER_X - 6 <= x <= MOTOR_SLIDER_X + MOTOR_SLIDER_WIDTH + 6):
-            return None
-        row = (y - MOTOR_SLIDER_Y) // MOTOR_ROW_HEIGHT
-        if row < 0 or row >= len(MOTOR_MODELS):
-            return None
-        return MOTOR_MODELS[row].motor_id
-
-    def _move_motor_slider(self, x):
-        position = max(
-            0.0, min(1.0, (x - MOTOR_SLIDER_X) / MOTOR_SLIDER_WIDTH))
-        motor_id = self.dragging_motor
-        self.set_motor(motor_id, position)
-        return ("motor_position", motor_id, position)
-
     def set_eye(self, openness, color):
         self.col_tgt = color
         for role in ("iris_size", "upper_eyelid", "lower_eyelid"):
@@ -200,144 +435,99 @@ class SimPlatform(Platform):
     def blink(self):
         self.blink_t = 0.0
 
+    # ---------- events ----------
     def poll_events(self):
         ev = []
         for e in pygame.event.get():
             position = getattr(e, "pos", None)
             if e.type in (pygame.QUIT, pygame.WINDOWCLOSE):
                 ev.append("quit")
-            elif self.ha_config_open and e.type == pygame.TEXTINPUT:
-                value = e.text.replace("\r", "").replace("\n", "")
-                field = self.ha_fields[0]
-                if len(field) + len(value) <= 2048:
-                    self.ha_fields[0] += value
-            elif self.ha_config_open and e.type == pygame.KEYDOWN:
-                if e.key == pygame.K_ESCAPE:
-                    self.close_ha_config()
-                elif e.key == pygame.K_BACKSPACE:
-                    self.ha_fields[0] = self.ha_fields[0][:-1]
-                elif e.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                    self.close_ha_config()
-                    ev.append(("ha_oauth_connect", self.ha_fields[0]))
-            elif (e.type == pygame.MOUSEBUTTONDOWN and e.button == 1
-                  and position is not None and position[1] < 42):
-                self.dragging_window = True
-            elif (self.ha_config_open
-                  and e.type == pygame.MOUSEBUTTONDOWN
-                  and position is not None):
-                if e.button == 1 and 620 <= position[0] <= 890 and 390 <= position[1] <= 436:
-                    self.close_ha_config()
-                    ev.append(("ha_oauth_connect", self.ha_fields[0]))
-                elif e.button == 1 and 910 <= position[0] <= 1180 and 390 <= position[1] <= 436:
-                    self.close_ha_config()
-                    ev.append(("ha_oauth_disconnect",))
             elif e.type == pygame.KEYDOWN:
                 if e.key == pygame.K_SPACE: ev.append("wake")
                 elif e.key == pygame.K_ESCAPE: ev.append("quit")
-                elif e.key == pygame.K_h:
-                    ev.append(("open_ha_config",))
+                elif e.key == pygame.K_h: ev.append(("open_ha_config",))
             elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
                 self.dragging_model = False
-                self.dragging_window = None
-                self.dragging_motor = None
                 self.last_mouse_position = None
-            elif e.type == pygame.MOUSEMOTION:
-                if self.dragging_window:
-                    x, y = self.model_window.position
-                    dx, dy = e.rel
-                    self.model_window.position = (x + dx, y + dy)
-                elif self.dragging_motor is not None:
-                    if position is not None:
-                        ev.append(self._move_motor_slider(position[0]))
-                elif self.dragging_model and position is not None:
-                    if self.last_mouse_position is not None:
-                        dx = position[0] - self.last_mouse_position[0]
-                        dy = position[1] - self.last_mouse_position[1]
-                        self.cad_model.orbit(dx, dy)
-                    self.last_mouse_position = position
+            elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and position:
+                self.dragging_model = True
+                self.last_mouse_position = position
+            elif e.type == pygame.MOUSEMOTION and self.dragging_model and position:
+                if self.last_mouse_position is not None:
+                    dx = position[0] - self.last_mouse_position[0]
+                    dy = position[1] - self.last_mouse_position[1]
+                    self.cad_model.orbit(dx, dy)
+                self.last_mouse_position = position
             elif e.type == pygame.MOUSEWHEEL:
-                wheel_position = position or pygame.mouse.get_pos()
-                if wheel_position[0] < PANEL_X:
-                    self.cad_model.zoom(e.y)
-            elif (e.type == pygame.MOUSEBUTTONDOWN and e.button == 1
-                  and position is not None):
-                if position[0] < PANEL_X:
-                    self.dragging_model = True
-                    self.last_mouse_position = position
-                elif 54 <= position[1] <= 88:
-                    if PANEL_RIGHT - 82 <= position[0] <= PANEL_RIGHT - 48:
-                        change = self._cycle_device("input", -1)
-                        if change: ev.append(("audio_device", *change))
-                    elif PANEL_RIGHT - 42 <= position[0] <= PANEL_RIGHT - 8:
-                        change = self._cycle_device("input", 1)
-                        if change: ev.append(("audio_device", *change))
-                elif 96 <= position[1] <= 130:
-                    if PANEL_RIGHT - 82 <= position[0] <= PANEL_RIGHT - 48:
-                        change = self._cycle_device("output", -1)
-                        if change: ev.append(("audio_device", *change))
-                    elif PANEL_RIGHT - 42 <= position[0] <= PANEL_RIGHT - 8:
-                        change = self._cycle_device("output", 1)
-                        if change: ev.append(("audio_device", *change))
-                elif 138 <= position[1] <= 172:
-                    if PANEL_RIGHT - 82 <= position[0] <= PANEL_RIGHT - 48:
-                        change = self._cycle_model(-1)
-                        if change: ev.append(change)
-                    elif PANEL_RIGHT - 42 <= position[0] <= PANEL_RIGHT - 8:
-                        change = self._cycle_model(1)
-                        if change: ev.append(change)
-                else:
-                    motor_id = self._motor_slider_at(position)
-                    if motor_id is not None:
-                        self.dragging_motor = motor_id
-                        ev.append(self._move_motor_slider(position[0]))
+                self.cad_model.zoom(e.y)
+        try:
+            self.root.update()
+        except self.tk.TclError:
+            ev.append("quit")
+        ev.extend(self._events)
+        self._events.clear()
         return ev
 
-    def _fit_text(self, text, max_width):
-        while text and self.font.size(text)[0] > max_width:
-            text = text[:-4] + "..." if len(text) > 4 else text[:-1]
-        return text
+    # ---------- rendering ----------
+    def _sync_panel(self):
+        self._syncing = True
+        try:
+            for motor_id, scale in self.scales.items():
+                position = self.motor_positions[motor_id]
+                if (motor_id != self.dragging_motor
+                        and abs(float(scale.get()) - position) > 0.002):
+                    scale.set(position)
+                if motor_id != self.dragging_motor:
+                    self.motor_values[motor_id].configure(text=f"{position:.2f}")
+                else:
+                    self.motor_values[motor_id].configure(
+                        text=f"{float(scale.get()):.2f}")
+        finally:
+            self._syncing = False
+        for (canvas, bar, value), level in (
+                (self.mic_meter, self.mic_level),
+                (self.speaker_meter, self.speaker_level)):
+            width = max(1, canvas.winfo_width())
+            canvas.coords(bar, 0, 0, width * level, 10)
+            value.configure(text=f"{level * 100:.0f}%")
 
-    def _draw_selector(self, title, items, position, y):
-        s = self.screen
-        s.blit(self.font.render(title, True, (205, 210, 225)), (PANEL_X, y + 7))
-        left = pygame.Rect(PANEL_RIGHT - 82, y, 34, 32)
-        right = pygame.Rect(PANEL_RIGHT - 42, y, 34, 32)
-        for rect, label in ((left, "<"), (right, ">")):
-            pygame.draw.rect(s, (54, 60, 76), rect, border_radius=5)
-            s.blit(self.font.render(label, True, (235, 240, 250)),
-                   (rect.x + 12, rect.y + 7))
-        if items:
-            item = items[position]
-            if isinstance(item, dict):
-                label = f"{item['name']} ({item['host']}, {item['rate']} Hz)"
-                color = (160, 220, 180)
-            else:
-                label, color = str(item), (190, 185, 255)
-        else:
-            label, color = "사용 가능한 장치 없음", (255, 110, 110)
-        label = self._fit_text(label, PANEL_RIGHT - PANEL_X - 220)
-        s.blit(self.font.render(label, True, color), (PANEL_X + 100, y + 7))
+    def _draw_gpio(self):
+        left = GPIO_LABEL_W
+        right = GPIO_WIDTH - GPIO_VALUE_W
+        step = (right - left) / HISTORY
+        for idx, (key, kind, value_id, line) in enumerate(self.gpio_items):
+            history = self.hist[key] if kind == "pin" else self.motor_hist[key]
+            if not history:
+                continue
+            self.gpio_canvas.itemconfigure(
+                value_id, text=f"{history[-1]:.2f}")
+            base = idx * GPIO_ROW + GPIO_ROW - 4
+            if len(history) > 1:
+                coords = []
+                last = len(history) - 1
+                for i, value in enumerate(history):
+                    coords += (right - (last - i) * step,
+                               base - max(0.0, min(1.0, value)) * (GPIO_ROW - 8))
+                self.gpio_canvas.coords(line, *coords)
 
-    def _draw_meter(self, label, value, y, color):
-        s = self.screen
-        s.blit(self.small_font.render(label, True, (195, 205, 220)), (PANEL_X, y))
-        x, width, height = PANEL_X + 125, PANEL_RIGHT - PANEL_X - 165, 13
-        pygame.draw.rect(s, (42, 46, 56), (x, y + 1, width, height), border_radius=5)
-        fill = int(width * value)
-        if fill:
-            pygame.draw.rect(s, color, (x, y + 1, fill, height), border_radius=5)
-        s.blit(self.small_font.render(f"{value * 100:3.0f}%", True, (220, 225, 235)),
-               (x + width + 8, y - 2))
-
-    def _motor_position(self, role):
-        return self.motor_positions[MOTOR_ID_BY_ROLE[role]]
+    def _update_avatar(self):
+        color = ui.readable_color(self.col_tgt)
+        if color == self._avatar_color:
+            return
+        from PIL import ImageTk
+        self._avatar_color = color
+        self.status_label.configure(fg=self._state_text_color())
+        self.avatar_image = ImageTk.PhotoImage(
+            ui.load_aperture_image(54, color + (255,)))
+        self.avatar.delete("all")
+        self.avatar.create_image(31, 31, image=self.avatar_image)
 
     def render(self):
         dt = self.clock.tick(60) / 1000
         k = min(1.0, dt * 10)
         eye_open = min(
-            self._motor_position("upper_eyelid"),
-            self._motor_position("lower_eyelid"))
+            self.motor_positions[MOTOR_ID_BY_ROLE["upper_eyelid"]],
+            self.motor_positions[MOTOR_ID_BY_ROLE["lower_eyelid"]])
         self.open_now += (eye_open - self.open_now) * k
         for i in range(3):
             self.col_now[i] += (self.col_tgt[i] - self.col_now[i]) * k
@@ -355,109 +545,25 @@ class SimPlatform(Platform):
                     render_positions[motor_id] = min(
                         render_positions[motor_id], blink_open)
 
-        s = self.screen
-        s.fill((0, 0, 0, 0))
-        pygame.draw.rect(s, (18, 18, 22, 255), (PANEL_X, 0, W - PANEL_X, H))
-        self.model_overlay.fill((0, 0, 0, 0))
-        pygame.draw.rect(
-            self.model_overlay, (18, 18, 22, 190), (0, 0, PANEL_X, 42))
-        self.model_overlay.blit(self.small_font.render(
-            "PERSONALITY CORE MK III  |  Top bar: move  Drag: rotate  Wheel: zoom",
-            True, (210, 218, 235)), (14, 14))
-        s.blit(self.font.render("CORE / LIVE AUDIO", True, (220, 225, 240)), (PANEL_X, 18))
-        self._draw_selector("MIC", self.input_devices, self.input_position, 54)
-        self._draw_selector("SPEAKER", self.output_devices, self.output_position, 96)
-        self._draw_selector("LIVE MODEL", self.live_models, self.model_position, 138)
-        status_color = (255, 125, 110) if self.status_error else (150, 175, 205)
-        status = self._fit_text(self.status_message, PANEL_RIGHT - PANEL_X)
-        s.blit(self.small_font.render(status, True, status_color), (PANEL_X, 179))
-        self._draw_meter("MIC SIGNAL", self.mic_level, 203, (70, 190, 245))
-        self._draw_meter("SPEAKER SIGNAL", self.speaker_level, 228, (100, 225, 140))
-        ha_color = (255, 125, 110) if self.ha_error else (150, 210, 175)
-        s.blit(self.small_font.render(
-            self._fit_text(f"HOME ASSISTANT MCP: {self.ha_status}", PANEL_RIGHT - PANEL_X),
-            True, ha_color), (PANEL_X, 248))
-
-        s.blit(self.font.render("Virtual GPIO", True, (200, 200, 210)), (PANEL_X, 265))
-        x0, x1 = PANEL_X, PANEL_RIGHT
-        for idx, pin in enumerate(PINS):
+        for pin in PINS:
             self.hist[pin].append(self.cur[pin])
-            y0 = 296 + idx * 44
-            label = f"{pin} ({PIN_MAP[pin]})  {self.cur[pin]:.2f}"
-            s.blit(self.small_font.render(label, True, (170, 200, 170)), (x0, y0))
-            pygame.draw.line(s, (60, 60, 70), (x0, y0 + 34), (x1, y0 + 34))
-            history = self.hist[pin]
-            points = [
-                (x1 - (len(history) - 1 - i) * (x1 - x0) / 600,
-                 y0 + 34 - value * 20)
-                for i, value in enumerate(history)
-            ]
-            if len(points) > 1:
-                pygame.draw.lines(s, (90, 220, 130), False, points, 2)
+        for motor_id, position in self.motor_positions.items():
+            self.motor_hist[motor_id].append(position)
+        self._frame += 1
+        self._sync_panel()
+        if self._frame % 3 == 0:
+            self._update_avatar()
+            if self.tabs.index(self.tabs.select()) == 1:
+                self._draw_gpio()
 
-        s.blit(
-            self.font.render("Motor targets (drag to adjust)", True, (200, 200, 210)),
-            (PANEL_X, 565))
-        bar_x, bar_width = MOTOR_SLIDER_X, MOTOR_SLIDER_WIDTH
-        for idx, motor in enumerate(MOTOR_MODELS):
-            y = MOTOR_SLIDER_Y + idx * MOTOR_ROW_HEIGHT
-            position = self.motor_positions[motor.motor_id]
-            label = f"{motor.motor_id:02d}  {motor.description}"
-            s.blit(self.small_font.render(label, True, (190, 195, 210)), (PANEL_X, y))
-            bar_rect = pygame.Rect(bar_x, y + 3, bar_width, 9)
-            pygame.draw.rect(s, (42, 46, 56), bar_rect, border_radius=4)
-            fill_width = int(bar_width * position)
-            if fill_width:
-                pygame.draw.rect(
-                    s, (100, 175, 230),
-                    (bar_x, y + 3, fill_width, 9), border_radius=4)
-            pygame.draw.circle(
-                s, (225, 232, 242),
-                (bar_x + round(bar_width * position), y + 7), 5)
-            value = self.small_font.render(f"{position:.2f}", True, (220, 225, 235))
-            s.blit(value, (PANEL_RIGHT - 38, y))
+        self.overlay.fill((0, 0, 0, 0))
+        pygame.draw.rect(self.overlay, (18, 18, 22, 190), (0, 0, W, 34))
+        self.overlay.blit(self.small_font.render(
+            "PERSONALITY CORE MK III  |  Drag: rotate  Wheel: zoom  "
+            "SPACE: wake  ESC: quit",
+            True, (210, 218, 235)), (14, 10))
         iris_color = tuple(channel / 255.0 for channel in self.col_now)
-        if self.ha_config_open:
-            self._draw_ha_config()
-        self.model_overlay.blit(s, (0, 0))
         self.cad_model.render(
-            render_positions, self.model_overlay, (PANEL_X, H),
-            iris_color=iris_color)
+            render_positions, self.overlay, (W, H), iris_color=iris_color)
         pygame.display.flip()
         return dt
-
-    def _draw_ha_config(self):
-        s = self.screen
-        overlay = pygame.Surface((W, H), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 205))
-        s.blit(overlay, (0, 0))
-        panel = pygame.Rect(580, 190, 640, 380)
-        pygame.draw.rect(s, (28, 31, 40), panel, border_radius=12)
-        pygame.draw.rect(s, (90, 105, 130), panel, width=2, border_radius=12)
-        s.blit(self.font.render("Home Assistant OAuth 연결", True, (235, 240, 250)),
-               (620, 220))
-        s.blit(self.small_font.render(
-            "먼저 HA /config/www에 OAuth 메타데이터 파일을 설치하세요 (README 참고).",
-            True, (185, 195, 210)), (620, 252))
-        s.blit(self.small_font.render(
-            "Device Control URL 사용. 서버 주소는 /api/mcp/assist로 보정됩니다.",
-            True, (185, 195, 210)), (620, 270))
-        s.blit(self.small_font.render("MCP 서버 URL", True, (195, 205, 220)),
-               (620, 294))
-        field = pygame.Rect(620, 314, 560, 46)
-        pygame.draw.rect(s, (17, 19, 25), field, border_radius=5)
-        pygame.draw.rect(s, (115, 175, 235), field, width=2, border_radius=5)
-        text = self._fit_text(self.ha_fields[0], field.width - 22)
-        s.blit(self.small_font.render(text, True, (225, 230, 240)),
-               (field.x + 10, field.y + 15))
-        login_button = pygame.Rect(620, 390, 270, 46)
-        logout_button = pygame.Rect(910, 390, 270, 46)
-        pygame.draw.rect(s, (54, 95, 135), login_button, border_radius=6)
-        pygame.draw.rect(s, (75, 65, 70), logout_button, border_radius=6)
-        s.blit(self.font.render("OAuth 로그인", True, (245, 248, 255)),
-               (login_button.x + 84, login_button.y + 14))
-        s.blit(self.font.render("로그인 정보 삭제", True, (245, 235, 235)),
-               (logout_button.x + 100, logout_button.y + 14))
-        s.blit(self.small_font.render(
-            "로그인 승인 후 이 앱으로 돌아오세요.  ENTER: 로그인  ESC: 닫기",
-            True, (175, 185, 200)), (660, 472))

@@ -88,9 +88,11 @@ control.
 
 The Gemini API key is requested only when no key is available in the environment
 or `.env`. A key entered at the prompt is saved to `.env` for later runs.
-The simulator shows the 3D model and control panel in one window, with the
-controls on the right. Drag the top header area to move the window; closing it
-exits the app.
+The simulator opens two windows: a 3D model window (drag to orbit, wheel to
+zoom) and a separate dark control panel styled like the assistant mode. The
+panel has Gemini Live model, microphone and speaker drop-downs, signal meters,
+a Home Assistant button, and **모터** / **Virtual GPIO** tabs. `SPACE` wakes the
+core, `H` opens the Home Assistant page, and closing either window exits the app.
 
 ## Windows assistant mode
 

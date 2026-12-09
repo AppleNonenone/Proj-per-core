@@ -16,8 +16,6 @@ def contains_wake_word(text, wake_word=WAKE_WORD):
     if not target:
         return False
     variants = [target]
-    if target == ["wheatley"]:
-        variants.append(["wheat", "lee"])
     return any(
         words[index:index + len(variant)] == variant
         for variant in variants
@@ -30,8 +28,6 @@ def _wake_word_end(result, wake_word):
     if not target:
         return None
     variants = [target]
-    if target == ["wheatley"]:
-        variants.append(["wheat", "lee"])
     recognized = result.get("result", []) or []
     words = [
         re.findall(r"[a-z]+", token.get("word", "").lower())
@@ -59,8 +55,6 @@ class WakeWordDetector:
         self.wake_word = wake_word
         wake_phrase = " ".join(re.findall(r"[a-z]+", wake_word.lower()))
         alternatives = [wake_phrase, "[unk]"]
-        if wake_phrase == "wheatley":
-            alternatives.append("wheat lee")
         grammar = json.dumps(alternatives)
         self._recognizer = KaldiRecognizer(self._model, SAMPLE_RATE, grammar)
         self._recognizer.SetWords(True)
