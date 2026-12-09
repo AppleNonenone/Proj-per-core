@@ -128,6 +128,11 @@ class GeminiLiveBrain:
                 read_env("APEX_DEVICE_VOLUME") or 1.0)))
         except ValueError:
             self._device_gain = 1.0
+        try:        # Echo 마이크 입력 증폭 배율 (기본 1.0)
+            self._device_mic_gain = min(16.0, max(0.1, float(
+                read_env("APEX_DEVICE_MIC_GAIN") or 1.0)))
+        except ValueError:
+            self._device_mic_gain = 1.0
         self._chime_pcm = _make_chime(self.np, self.OUT_RATE)
         self._loop, self._mic_q = None, None
         self._in_speech, self._last_voice, self._turn_audio = False, 0.0, False
@@ -352,6 +357,11 @@ class GeminiLiveBrain:
     def _device_on_audio(self, data):
         """장치 마이크 음성(16 kHz, 16-bit)을 PC 마이크와 같은 512샘플 블록으로 처리."""
         step = self.BLOCK * 2
+        if self._device_mic_gain != 1.0 and len(data) >= 2:
+            np = self.np
+            samples = np.frombuffer(data[:len(data) & ~1], dtype=np.int16).astype(np.float32)
+            data = np.clip(samples * self._device_mic_gain, -32768, 32767).astype(
+                np.int16).tobytes()
         self._device_buf += data
         while len(self._device_buf) >= step:
             frame = bytes(self._device_buf[:step])
