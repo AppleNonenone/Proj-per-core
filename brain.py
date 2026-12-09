@@ -22,6 +22,14 @@ LIVE_API_VERSION = "v1beta"
 VOICE_START_BLOCKS = 3
 
 
+def _is_final_turn_complete(server_content):
+    if not server_content.turn_complete:
+        return False
+    status = getattr(server_content, "interaction_status", None)
+    status = getattr(status, "value", status)
+    return status not in ("IN_PROGRESS", "REQUIRES_ACTION")
+
+
 class FakeBrain:
     def __init__(self, model, available_models=None):
         self.is_playing, self.level, self.mic_level = False, 0.0, 0.0
@@ -434,7 +442,7 @@ class GeminiLiveBrain:
                         self.events.put(("text", "user", sc.input_transcription.text))
                     if sc.output_transcription and sc.output_transcription.text:
                         self.events.put(("text", "core", sc.output_transcription.text))
-                    if sc.turn_complete:
+                    if _is_final_turn_complete(sc):
                         self._turn_audio = False
                         self.events.put(("turn_done",))
                 if r.tool_call:
@@ -588,9 +596,11 @@ def live_session_config(model, persona: Persona, home_assistant_tools=()):
         "When asked to move the robot's eye or mechanical parts, use "
         "set_motor_position with the matching motor ID. "
         "When asked to control Home Assistant, use the matching Home Assistant "
-        "MCP tool and report its result accurately. Keep spoken replies fairly "
-        "concise: answer directly, usually in 1-3 short sentences. Add at most "
-        "one brief aside; avoid long tangents and repetition."
+        "MCP tool and report its result accurately. Keep spoken replies concise: "
+        "one short sentence for simple requests and at most two for multi-item "
+        "requests. Complete all requested Home Assistant calls before giving "
+        "one combined summary; never repeat confirmations. Report tool failures "
+        "once without claiming success. One brief quip is fine, but avoid tangents."
     )
     speech_config = {
         "voice_config": {"prebuilt_voice_config": {"voice_name": persona.voice}},

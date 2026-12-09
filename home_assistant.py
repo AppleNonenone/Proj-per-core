@@ -17,7 +17,8 @@ OAUTH_TOKEN_PATH = os.path.join(
 CALLBACK_HOST = "127.0.0.1"
 CALLBACK_PORT = 8765
 CALLBACK_PATH = "/oauth/callback"
-DEFAULT_MCP_PATH = "/api/mcp"
+DEFAULT_MCP_PATH = "/api/mcp/assist"
+MAIN_MCP_PATH = "/api/mcp"
 CLIENT_METADATA_PATH = "/local/apex-mcp-client.json"
 _SCHEMA_KEYS = {
     "type", "description", "enum", "properties", "required", "items",
@@ -44,8 +45,12 @@ def _default_mcp_endpoint(url):
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return url
     if parsed.path in ("", "/"):
-        return urlunsplit((
-            parsed.scheme, parsed.netloc, DEFAULT_MCP_PATH, parsed.query, ""))
+        path = DEFAULT_MCP_PATH
+    elif parsed.path.rstrip("/") == MAIN_MCP_PATH:
+        path = DEFAULT_MCP_PATH
+    else:
+        return url
+    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
     return url
 
 

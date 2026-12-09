@@ -92,10 +92,10 @@ or `.env`. A key entered at the prompt is saved to `.env` for later runs.
 Press `H` in the simulator to enter the Home Assistant MCP server URL and start
 OAuth login in your browser. After approving the connection, return to APEX.
 The local callback uses `http://127.0.0.1:8765/oauth/callback`; keep that port
-available. Use the **Main URL** shown under **Settings > System > AI**; unlike
-the Device Control URL, it exposes all tool sets enabled for that endpoint. If
-only the server host is entered, APEX appends `/api/mcp`. The server URL is
-saved in `.env` as `HA_MCP_URL`; OAuth tokens are stored locally in the
+available. Use the **Device Control URL** shown under **Settings > System > AI**;
+it limits APEX to entities exposed to voice assistants. If only the server host
+or the Main URL (`/api/mcp`) is entered, APEX uses `/api/mcp/assist`. The server
+URL is saved in `.env` as `HA_MCP_URL`; OAuth tokens are stored locally in the
 ignored `.ha_mcp_oauth.json` file.
 
 Home Assistant uses OAuth Client ID Metadata Documents instead of dynamic

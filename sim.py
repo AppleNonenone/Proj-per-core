@@ -410,7 +410,7 @@ class SimPlatform(Platform):
             "먼저 HA /config/www에 OAuth 메타데이터 파일을 설치하세요 (README 참고).",
             True, (185, 195, 210)), (340, 252))
         s.blit(self.small_font.render(
-            "Main URL을 사용합니다. 서버 주소만 입력하면 /api/mcp가 추가됩니다.",
+            "Device Control URL 사용. 서버 주소는 /api/mcp/assist로 보정됩니다.",
             True, (185, 195, 210)), (340, 270))
         s.blit(self.small_font.render("MCP 서버 URL", True, (195, 205, 220)),
                (340, 294))
