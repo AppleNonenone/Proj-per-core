@@ -27,6 +27,10 @@ PLAYBACK_MUTE_SECONDS = 1.2  # 스피커 출력 직후 마이크 무시 시간 (
 POST_SPEECH_QUIET_SECONDS = 1.0  # 내 발화가 끝난 직후 마이크 무시 시간 (잔소리가 새 발화로 잡혀 THINK로 가는 것 방지)
 HA_TOOL_TIMEOUT = 20  # Home Assistant 도구 호출 최대 대기(초)
 _UNSET_AUDIO_DEVICE = object()
+SOURCE_AREA_HINTS = {
+    "device": ("living room (거실)", "bedroom (침실)"),
+    "pc": ("bedroom (침실)", "living room (거실)"),
+}
 SOURCE_LABELS = {"pc": "PC", "device": "Echo"}     # 요청을 보낸 기기 (UI의 "나 (기기)" 표시용)
 
 
@@ -189,6 +193,7 @@ class GeminiLiveBrain:
                         and time.monotonic() - pending < 1.5):
                     source = "device"
                 self._listen_src = self._out_src = source
+                self._announce_source(source)
                 if source == "device":         # 장치 버튼으로 불러도 호출어처럼 효과음을 낸다
                     self._play_wake_chime(source)
         else:
@@ -203,6 +208,19 @@ class GeminiLiveBrain:
         loop = self._loop
         if loop is not None and self._mic_q is not None:
             loop.call_soon_threadsafe(self._flush_pending_text)
+
+    def _announce_source(self, source):
+        """이번 발화를 보낸 기기를 모델에 알려 기본 제어 구역을 정하게 한다."""
+        loop = self._loop
+        if loop is None or self._mic_q is None:
+            return
+        near, other = SOURCE_AREA_HINTS.get(source, SOURCE_AREA_HINTS["pc"])
+        note = (
+            f"[context: this request comes from the {SOURCE_LABELS.get(source, source)} "
+            f"device located in the {near}. For Home Assistant control, default to "
+            f"devices in the {near} only. Control the {other} too only if the user "
+            f"explicitly names it or asks for everywhere/all rooms.]")
+        loop.call_soon_threadsafe(self._enqueue, ("context", note))
 
     def _flush_pending_text(self):
         while True:
@@ -565,6 +583,7 @@ class GeminiLiveBrain:
         self._listening = True
         self._quiet_until = 0.0
         self._play_wake_chime(source)
+        self._announce_source(source)
         self._in_speech = has_followup_speech
         self._voiced_blocks = MIN_SPEECH_BLOCKS if has_followup_speech else 0
         self._voice_streak = 0
@@ -734,6 +753,16 @@ class GeminiLiveBrain:
                 self._queue_overflow_reported = False
             if chunk is None:
                 await session.send_realtime_input(audio_stream_end=True)
+                continue
+            if isinstance(chunk, tuple) and chunk[0] == "context":
+                try:
+                    await session.send_client_content(
+                        turns=self.types.Content(
+                            role="user",
+                            parts=[self.types.Part(text=chunk[1])]),
+                        turn_complete=False)
+                except Exception as e:
+                    self.events.put(("error", f"기기 컨텍스트 전송 실패: {e!r}"))
                 continue
             if isinstance(chunk, tuple) and chunk[0] == "text":
                 await session.send_client_content(
@@ -945,7 +974,16 @@ def live_session_config(
         "one short sentence for simple requests and at most two for multi-item "
         "requests. Complete all requested Home Assistant calls before giving "
         "one combined summary; never repeat confirmations. Report tool failures "
-        "once without claiming success. One brief quip is fine, but avoid tangents."
+        "once without claiming success. One brief quip is fine, but avoid tangents. "
+        "Device location rule: requests from the Echo device are made from the "
+        "living room (거실), so by default only control living-room devices; "
+        "requests from the PC are made from the bedroom (침실), so by default "
+        "only control bedroom devices. Each turn begins with a [context: ...] "
+        "note saying which device the request came from. Only also control the "
+        "other room when the user explicitly names it or says all/everywhere "
+        "(e.g. 'bedroom lights too', '침실 불도 꺼줘', '집 전체'). For a vague "
+        "request like 'turn off the lights', act only on the current room's "
+        "lights."
     )
     if persona.korean_name:
         system_instruction += (
