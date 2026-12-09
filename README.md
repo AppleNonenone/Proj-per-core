@@ -195,6 +195,11 @@ remains active for `listen_timeout_seconds` before returning to wake-word
 standby. The window and tray status indicate the microphone/wake-word state.
 The `--fake` option disables live audio and replies.
 
+To start the assistant at Windows login, put a shortcut to `start_assistant.vbs` in the Startup
+folder (`Win+R`, `shell:startup`). If Home Assistant was unreachable at that moment (for example
+the network was not up yet), open **설정** and press **Home Assistant 재접속**; it reconnects with
+the saved `HA_MCP_URL` and also reopens the Gemini session.
+
 ## Home Assistant MCP
 
 Press `H` in the simulator to enter the Home Assistant MCP server URL and start

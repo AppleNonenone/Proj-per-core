@@ -82,6 +82,8 @@ class FakeBrain:
             self.available_models.append(model)
         self.model = model
 
+    def reconnect_home_assistant(self): return False
+
     def set_listening(self, on):
         self.listening = on
         self.is_playing, self.level = False, 0.0
@@ -284,6 +286,14 @@ class GeminiLiveBrain:
         self._ha_url = url
         if self._loop is not None and self._ha_change is not None:
             self._loop.call_soon_threadsafe(self._ha_change.set)
+
+    def reconnect_home_assistant(self):
+        """저장된 주소로 Home Assistant에 다시 접속한다. 주소가 없으면 False."""
+        if not self._ha_url:
+            return False
+        if self._loop is not None and self._ha_change is not None:
+            self._loop.call_soon_threadsafe(self._ha_change.set)
+        return True
 
     def _open_audio_streams(self):
         self.close_audio_streams()

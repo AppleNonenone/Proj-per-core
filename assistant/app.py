@@ -141,6 +141,32 @@ class AssistantApp:
         self.output_box = self._settings_row(
             ttk, "출력 장치 (스피커)", self._on_output_selected)
         self.model_values, self.input_devices, self.output_devices = [], [], []
+        tk.Label(
+            self.settings_page, text="Home Assistant", fg="#94a3b8", bg="#0b1220",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(14, 2))
+        self.ha_button = tk.Button(
+            self.settings_page, text="Home Assistant 재접속",
+            command=self._on_ha_reconnect,
+            fg="#e5e7eb", bg="#263248", activebackground="#334155",
+            activeforeground="#e5e7eb", relief="flat", font=("Segoe UI", 10),
+            pady=6,
+        )
+        self.ha_button.pack(fill="x")
+
+    def _on_ha_reconnect(self):
+        if self.brain.reconnect_home_assistant():
+            self._set_status("Home Assistant 재접속 중")
+            self._append_message(
+                "Home Assistant", "재접속을 시도합니다. (대화 세션도 새로 연결됩니다)",
+                "home_assistant")
+        else:
+            self._set_status("Home Assistant 주소 없음", "error")
+            self._append_message(
+                "Home Assistant",
+                "재접속할 수 없습니다: Home Assistant 주소(HA_MCP_URL)가 설정되어 있지 않습니다.",
+                "system")
+        self._close_settings()
 
     def _settings_row(self, ttk, label, handler):
         self.tk.Label(
