@@ -38,8 +38,15 @@ def wake_variants(name):
         return []
     variants = [target]
     last = target[-1]
-    if re.fullmatch(r"[가-힣]{3,}", last) and last.endswith("이"):
-        variants.append(target[:-1] + [last[:-1]])
+    if re.fullmatch(r"[가-힣]{3,}", last):
+        stems = []
+        if last[-1] in "아야":          # 호격 조사: 춘식아 -> 춘식, 춘식이
+            stems += [last[:-1], last[:-1] + "이"]
+        elif last.endswith("이"):       # 춘식이 -> 춘식
+            stems.append(last[:-1])
+        for stem in stems:
+            if stem != last:
+                variants.append(target[:-1] + [stem])
     return variants
 
 
@@ -80,13 +87,13 @@ class _Stream:
         self.wake_word, self.language = wake_word, language
         if self.model.vosk_model_find_word("[unk]") >= 0:
             # [unk] 가 있는 모델: 호출어만 찾도록 문법을 제한해 가볍고 정확하게 인식한다.
-            phrases = [" ".join(variant) for variant in wake_variants(wake_word)]
+            phrases = self._known_phrases(wake_word)
             grammar = json.dumps(phrases + ["[unk]"], ensure_ascii=False)
             self.recognizer = KaldiRecognizer(self.model, SAMPLE_RATE, grammar)
         else:
             # [unk] 가 없는 모델(한국어 small): 호출어만 문법에 두면 아무 소리나
             # 호출어로 인식된다. 자유 인식은 이름을 놓치므로, 미끼 단어를 함께 넣는다.
-            phrases = [" ".join(variant) for variant in wake_variants(wake_word)]
+            phrases = self._known_phrases(wake_word)
             decoys = [
                 word for word in dict.fromkeys(_DECOY_WORDS)
                 if word not in phrases and self.model.vosk_model_find_word(word) >= 0]
@@ -94,6 +101,15 @@ class _Stream:
             self.recognizer = KaldiRecognizer(self.model, SAMPLE_RATE, grammar)
         self.recognizer.SetWords(True)
         self.segment_start = None
+
+    def _known_phrases(self, wake_word):
+        """모델 어휘에 있는 단어로만 이루어진 호출어 형태 (없는 단어는 인식될 수 없다)."""
+        phrases = [
+            " ".join(variant) for variant in wake_variants(wake_word)
+            if all(self.model.vosk_model_find_word(word) >= 0 for word in variant)]
+        if not phrases:
+            raise ValueError(f"호출어 '{wake_word}'가 모델 어휘에 없습니다.")
+        return phrases
 
 
 class WakeWordDetector:
