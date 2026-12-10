@@ -5,8 +5,11 @@
 __pycache__/
 .vscode/
 models/vosk-model-small-en-us-0.15/
-apex_assistant.log
+*.log
 models/vosk-model-small-ko-0.22/
+
+# Local tooling
+.claude/settings.local.json
 
 # Device firmware
 m5echo/firmware/*/.pio/
