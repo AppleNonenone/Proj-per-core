@@ -87,6 +87,8 @@ class FakeBrain:
         self.model = model
 
     def reconnect_home_assistant(self): return False
+    def device_status(self): return "disabled", "", 0
+    def reconnect_device(self): return False
 
     def set_listening(self, on):
         self.listening = on
@@ -162,6 +164,7 @@ class GeminiLiveBrain:
         self._pending_text = queue.Queue()
         # M5 장치(Wi-Fi 마이크/스피커) 연동
         self._device = None
+        self._device_port = 0
         self._device_connected = False
         self._device_buf = bytearray()
         self._device_tail_until = 0.0
@@ -315,6 +318,37 @@ class GeminiLiveBrain:
             self._loop.call_soon_threadsafe(self._ha_change.set)
         return True
 
+    def device_status(self):
+        """Echo 연결 상태: (상태 코드, 장치 이름, 포트).
+
+        상태 코드: "disabled"(토큰 없음) | "error"(포트 열기 실패/서버 미시작)
+                   | "waiting"(장치 대기 중) | "connected"
+        """
+        device = self._device
+        if device is None:
+            return ("disabled" if not read_env("APEX_DEVICE_TOKEN") else "error",
+                    "", self._device_port)
+        if device.connected:
+            return "connected", device.device_name, device.port
+        return ("waiting" if device.listening else "error"), "", device.port
+
+    def reconnect_device(self):
+        """Echo 연결을 새로 맺는다: 서버가 죽었으면 다시 열고, 연결돼 있으면 끊어 재접속시킨다."""
+        if not read_env("APEX_DEVICE_TOKEN") or self._loop is None:
+            return False
+        self._loop.call_soon_threadsafe(self._reconnect_device_async)
+        return True
+
+    def _reconnect_device_async(self):
+        device = self._device
+        if device is None or not device.listening:
+            for task in getattr(self, "_device_tasks", []):
+                task.cancel()
+            self._device = None
+            self._start_device_server()
+        else:
+            asyncio.ensure_future(device.disconnect())
+
     def _open_audio_streams(self):
         self.close_audio_streams()
         input_stream = output_stream = None
@@ -374,6 +408,7 @@ class GeminiLiveBrain:
             port = int(read_env("APEX_DEVICE_PORT") or 8766)
         except ValueError:
             port = 8766
+        self._device_port = port
         self._device = DeviceServer(
             token, port, self._device_on_audio, self._device_on_button,
             self._device_on_connection,

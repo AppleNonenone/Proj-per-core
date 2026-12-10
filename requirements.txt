@@ -1,4 +1,4 @@
-pygame
+pygame-ce
 numpy
 PyOpenGL>=3.1.7
 sounddevice

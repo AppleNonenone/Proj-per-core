@@ -17,7 +17,7 @@ set "PY="
 
 rem Try each candidate by actually running it. A bare "python" on PATH can be the
 rem Microsoft Store placeholder, which exists but is not a real Python.
-for %%C in ("py -3" "python" "python3") do (
+for %%C in ("py -3.13" "py -3.12" "py -3.11" "py -3" "python" "python3") do (
   if not defined PY (
     %%~C -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul && set "PY=%%~C"
   )

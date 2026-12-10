@@ -11,7 +11,7 @@ from common.ui_common import (
 
 
 class AssistantApp:
-    WIDTH, HEIGHT = 370, 460
+    WIDTH, HEIGHT = 370, 560
     THINK_TIMEOUT = 30.0      # 응답 대기 중 아무 신호가 없을 때 포기하는 시간(초)
     TOOL_IDLE_TIMEOUT = 6.0   # 도구 실행 후 추가 응답이 없으면 완료로 보는 시간(초)
     ERROR_COLOR = (251, 113, 133)
@@ -154,6 +154,64 @@ class AssistantApp:
         )
         self.ha_button.pack(fill="x")
 
+        tk.Label(
+            self.settings_page, text="Echo (M5 장치)", fg="#94a3b8", bg="#0b1220",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(14, 2))
+        echo_row = tk.Frame(self.settings_page, bg="#0b1220")
+        echo_row.pack(fill="x")
+        self.echo_dot = tk.Canvas(
+            echo_row, width=12, height=12, bg="#0b1220", highlightthickness=0)
+        self.echo_dot.pack(side="left", padx=(0, 6))
+        self.echo_label = tk.Label(
+            echo_row, text="", fg="#e5e7eb", bg="#0b1220",
+            font=("Segoe UI", 10), anchor="w", justify="left", wraplength=240)
+        self.echo_label.pack(side="left", fill="x", expand=True)
+        self.echo_button = tk.Button(
+            self.settings_page, text="Echo 재연결",
+            command=self._on_echo_reconnect,
+            fg="#e5e7eb", bg="#263248", activebackground="#334155",
+            activeforeground="#e5e7eb", relief="flat", font=("Segoe UI", 10),
+            pady=6,
+        )
+        self.echo_button.pack(fill="x", pady=(6, 0))
+        self._echo_shown = None
+
+    ECHO_STATUS = {      # 상태 코드 -> (점 색, 표시 문구)
+        "connected": ("#4ade80", "연결됨"),
+        "waiting": ("#fcd34d", "장치 대기 중"),
+        "error": ("#fb7185", "서버 오류 (포트를 열지 못함)"),
+        "disabled": ("#64748b", "사용 안 함 (APEX_DEVICE_TOKEN 없음)"),
+    }
+
+    def _refresh_echo_status(self):
+        state, name, port = self.brain.device_status()
+        if (state, name, port) == self._echo_shown:
+            return
+        self._echo_shown = (state, name, port)
+        color, text = self.ECHO_STATUS[state]
+        if state == "connected" and name:
+            text = f"연결됨: {name}"
+        if port and state != "disabled":
+            text += f" · 포트 {port}"
+        self.echo_dot.delete("all")
+        self.echo_dot.create_oval(1, 1, 11, 11, fill=color, outline=color)
+        self.echo_label.configure(text=text)
+        self.echo_button.configure(
+            state="disabled" if state == "disabled" else "normal")
+
+    def _on_echo_reconnect(self):
+        if self.brain.reconnect_device():
+            self._set_status("Echo 재연결 중")
+            self._append_message(
+                "Echo", "재연결을 시도합니다. 장치가 몇 초 안에 다시 접속합니다.",
+                "home_assistant")
+        else:
+            self._set_status("Echo 사용 안 함", "error")
+            self._append_message(
+                "Echo", "재연결할 수 없습니다: APEX_DEVICE_TOKEN이 설정되어 있지 않습니다.",
+                "system")
+
     def _on_ha_reconnect(self):
         if self.brain.reconnect_home_assistant():
             self._set_status("Home Assistant 재접속 중")
@@ -208,6 +266,8 @@ class AssistantApp:
         self.output_box.current(
             position(self.output_devices, self.brain.output_device))
 
+        self._echo_shown = None
+        self._refresh_echo_status()
         self.chat.pack_forget()
         self.settings_page.pack(
             fill="both", expand=True, padx=10, pady=(10, 8), before=self.footer)
@@ -463,6 +523,8 @@ class AssistantApp:
                 and time.monotonic() - self.wake_at > self.WAKE_FLASH_SECONDS):
             self._set_status(self.status.cget("text"), "listen")
         self._check_stalled_response()
+        if self.settings_open:      # 설정 화면이 열려 있으면 Echo 상태를 실시간 갱신
+            self._refresh_echo_status()
         if self.output_audio_pending and not self.brain.is_playing:
             self.output_audio_pending = False
         if (self.response_complete and not self.output_audio_pending

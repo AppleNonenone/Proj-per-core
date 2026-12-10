@@ -16,7 +16,20 @@ import asyncio
 import hmac
 import json
 
+import socket
+
 IN_RATE, OUT_RATE, PROTOCOL = 16000, 24000, 1
+BEACON_PORT = 8767          # 장치가 듣는 UDP 포트: PC 위치를 알려 IP가 바뀌어도 자동으로 찾게 한다
+BEACON_INTERVAL = 2.0
+
+
+def _local_ipv4s():
+    try:
+        return sorted({info[4][0] for info in socket.getaddrinfo(
+            socket.gethostname(), None, socket.AF_INET)
+            if not info[4][0].startswith("127.")})
+    except OSError:
+        return []
 
 
 class DeviceServer:
@@ -28,10 +41,17 @@ class DeviceServer:
         self.on_connection, self.on_error = on_connection, on_error
         self._ws = None
         self.device_name = ""
+        self.listening = False      # 포트가 실제로 열려 있는지
 
     @property
     def connected(self):
         return self._ws is not None
+
+    async def disconnect(self):
+        """현재 연결을 끊는다. 장치 펌웨어가 몇 초 안에 다시 접속한다."""
+        ws = self._ws
+        if ws is not None:
+            await ws.close(4001, "reconnect")
 
     async def run(self):
         from websockets.asyncio.server import serve
@@ -40,10 +60,40 @@ class DeviceServer:
             async with serve(
                     self._handle, self.host, self.port, max_size=2 ** 16,
                     ping_interval=15, ping_timeout=10):
-                await asyncio.Future()
+                self.listening = True
+                beacon = asyncio.ensure_future(self._beacon_loop())
+                try:
+                    await asyncio.Future()
+                finally:
+                    beacon.cancel()
         except OSError as error:
             self.on_error(
                 f"M5 장치 서버를 열 수 없습니다 (포트 {self.port}): {error}")
+        finally:
+            self.listening = False
+
+    def _beacon_message(self):
+        # 토큰을 직접 싣지 않고 HMAC 태그만 실어, 토큰을 모르는 쪽이 가짜 신호를 만들 수 없게 한다.
+        body = f"apex1:{self.port}"
+        tag = hmac.new(self.token, body.encode(), "sha256").hexdigest()[:32]
+        return f"{body}:{tag}".encode()
+
+    async def _beacon_loop(self):
+        """장치가 연결돼 있지 않은 동안 각 네트워크 인터페이스로 위치 신호를 방송한다."""
+        message = self._beacon_message()
+        while True:
+            if not self.connected:
+                for ip in _local_ipv4s():
+                    targets = {"255.255.255.255", ip.rsplit(".", 1)[0] + ".255"}
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                            sock.bind((ip, 0))
+                            for target in targets:
+                                sock.sendto(message, (target, BEACON_PORT))
+                    except OSError:
+                        pass
+            await asyncio.sleep(BEACON_INTERVAL)
 
     async def _authenticate(self, ws):
         try:
