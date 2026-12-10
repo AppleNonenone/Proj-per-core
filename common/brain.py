@@ -181,6 +181,8 @@ class GeminiLiveBrain:
         self._thread = None
         self._ha_url = load_config()
         self._ha_change = None
+        self._wake_evt = None
+        self._activity = 0.0
         self._pending_text = queue.Queue()
         # M5 장치(Wi-Fi 마이크/스피커) 연동
         self._device = None
@@ -214,9 +216,17 @@ class GeminiLiveBrain:
             return len(self._play) > 0 or time.monotonic() < self._device_tail_until
         return len(self._play) > 0
 
+    def _touch(self):
+        """세션이 필요한 활동이 생겼음을 알린다 (유휴 종료 방지 + 지연 연결 트리거)."""
+        self._activity = time.monotonic()
+        loop, evt = self._loop, self._wake_evt
+        if loop is not None and evt is not None:
+            loop.call_soon_threadsafe(evt.set)
+
     def set_listening(self, on):
         self._listening = on
         if on:
+            self._touch()
             if self._listen_src is None:       # 호출어가 아닌 경로(SPACE, 장치 버튼)로 깨운 경우
                 source = "pc"
                 pending, self._pending_src = self._pending_src, None
@@ -237,6 +247,7 @@ class GeminiLiveBrain:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("메시지를 입력해 주세요.")
         self._pending_text.put(text.strip())
+        self._touch()
         loop = self._loop
         if loop is not None and self._mic_q is not None:
             loop.call_soon_threadsafe(self._flush_pending_text)
@@ -865,12 +876,27 @@ class GeminiLiveBrain:
         self._model_change = asyncio.Event()
         self._shutdown = asyncio.Event()
         self._ha_change = asyncio.Event()
+        self._wake_evt = asyncio.Event()
         self._loop = loop
         self._flush_pending_text()
         self._start_device_server()
+        retry_delay = 3
         while not self._stopping.is_set():
             ha_client = None
             try:
+                # 지연 연결: 호출어/텍스트 입력 등 실제 필요가 생길 때만 Live 세션을 연다.
+                if not (self._listening or not self._mic_q.empty()
+                        or not self._pending_text.empty()):
+                    self.events.put(("status", "대기 중 (호출어를 기다리는 중 · Live 세션 닫힘)"))
+                    self._wake_evt.clear()
+                    waiters = [asyncio.create_task(self._wake_evt.wait()),
+                               asyncio.create_task(self._shutdown.wait())]
+                    await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                    for w in waiters:
+                        w.cancel()
+                    if self._shutdown.is_set():
+                        return
+                    continue
                 self._ha_change.clear()
                 if self._ha_url:
                     ha_client = HomeAssistantMCP(
@@ -903,12 +929,15 @@ class GeminiLiveBrain:
                 reconnect = False
                 async with self.client.aio.live.connect(model=model, config=config) as session:
                     self.events.put(("status", f"Gemini Live 연결됨 ({model})"))
+                    retry_delay = 3
+                    self._activity = time.monotonic()
                     tasks = [
                         asyncio.create_task(self._send(session)),
                         asyncio.create_task(self._recv(session, ha_client)),
                         asyncio.create_task(self._model_change.wait()),
                         asyncio.create_task(self._shutdown.wait()),
                         asyncio.create_task(self._ha_change.wait()),
+                        asyncio.create_task(self._idle_watch()),
                     ]
                     try:
                         done, _ = await asyncio.wait(
@@ -930,18 +959,36 @@ class GeminiLiveBrain:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if "1008" in repr(e) and "inactivity" in repr(e).lower():
+                    # 입력이 없어 서버가 닫은 정상 상황: 오류/재연결 없이 필요할 때 다시 연다.
+                    self.events.put(("status", "유휴로 Live 세션 종료 (필요할 때 다시 연결)"))
+                    continue
                 hint = ""
                 if "404" in repr(e):
                     hint = (" | 확인: Live API는 v1beta WebSocket 엔드포인트를 사용합니다. "
                             "모델 접근 권한과 persona.json의 agent.model 설정도 확인하세요.")
-                self.events.put(("error", f"Live 연결 오류: {e!r} (3초 후 재연결){hint}"))
+                self.events.put(("error", f"Live 연결 오류: {e!r} ({retry_delay}초 후 재연결){hint}"))
                 try:
-                    await asyncio.wait_for(self._shutdown.wait(), timeout=3)
+                    await asyncio.wait_for(self._shutdown.wait(), timeout=retry_delay)
                 except asyncio.TimeoutError:
                     pass
+                retry_delay = min(retry_delay * 2, 60)   # 지수 백오프로 API 호출 낭비 방지
             finally:
                 if ha_client is not None:
                     await ha_client.close()
+
+    IDLE_CLOSE_SECONDS = 25
+
+    async def _idle_watch(self):
+        """대화/입력/재생이 없으면 Live 세션을 스스로 닫는다 (서버 1008 유휴 종료 전에)."""
+        while True:
+            await asyncio.sleep(5)
+            busy = (self._listening or self._turn_audio or len(self._play) > 0
+                    or not self._mic_q.empty() or not self._pending_text.empty())
+            if busy:
+                self._activity = time.monotonic()
+            elif time.monotonic() - self._activity > self.IDLE_CLOSE_SECONDS:
+                return
 
     async def _send(self, session):
         while True:
@@ -973,6 +1020,7 @@ class GeminiLiveBrain:
         types = self.types
         while True:                       # receive()는 한 턴이 끝나면 종료되므로 반복
             async for r in session.receive():
+                self._activity = time.monotonic()
                 sc = r.server_content
                 if sc:
                     if sc.interrupted:
