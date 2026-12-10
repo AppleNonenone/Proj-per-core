@@ -130,7 +130,20 @@ class AssistantApp:
         tk = self.tk
         apply_dark_styles(self.root)
 
-        self.settings_page = tk.Frame(self.root, bg="#0b1220", padx=14, pady=12)
+        self.settings_outer = tk.Frame(self.root, bg="#0b1220")
+        self.settings_canvas = tk.Canvas(
+            self.settings_outer, bg="#0b1220", highlightthickness=0, height=120)
+        self.settings_canvas.pack(fill="both", expand=True)
+        self.settings_page = tk.Frame(
+            self.settings_canvas, bg="#0b1220", padx=14, pady=12)
+        page_window = self.settings_canvas.create_window(
+            (0, 0), window=self.settings_page, anchor="nw")
+        self.settings_page.bind("<Configure>", lambda _e: self.settings_canvas.configure(
+            scrollregion=self.settings_canvas.bbox("all")))
+        self.settings_canvas.bind("<Configure>", lambda e: self.settings_canvas.itemconfigure(
+            page_window, width=e.width))
+        self.root.bind_all("<MouseWheel>", self._on_settings_wheel, add="+")
+        self.root.bind_class("TCombobox", "<MouseWheel>", lambda _e: "break")
         tk.Label(
             self.settings_page, text="설정", fg="#e5e7eb", bg="#0b1220",
             font=("Segoe UI", 12, "bold"),
@@ -177,6 +190,8 @@ class AssistantApp:
         )
         self.echo_button.pack(fill="x", pady=(6, 0))
         self._echo_shown = None
+        if hasattr(self.brain, "location_entries"):
+            self._build_location_section()
         if hasattr(self.brain, "set_name"):
             tk.Label(
                 self.settings_page, text="이 기기 이름 (서버에 표시)", fg="#94a3b8",
@@ -195,6 +210,70 @@ class AssistantApp:
                 activeforeground="#e5e7eb", relief="flat", font=("Segoe UI", 10),
                 width=6,
             ).pack(side="left", padx=(6, 0))
+
+    def _location_focused(self):
+        """위치 입력칸에 입력 중이면 목록을 다시 그려 입력을 날리지 않는다."""
+        focus = self.root.focus_get()
+        return focus is not None and str(focus).startswith(str(self.location_frame))
+
+    def _on_settings_wheel(self, event):
+        if not self.settings_open:
+            return
+        canvas = self.settings_canvas
+        top, bottom = canvas.yview()
+        if top <= 0.0 and bottom >= 1.0:
+            return          # 한 화면에 다 들어가면 스크롤하지 않는다
+        canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    # ---------- 기기 위치 (서버 client 전용) ----------
+    LOCATION_PRESETS = ("거실", "침실")     # 기본으로 알려진 구역 (그 밖의 구역 이름도 직접 입력할 수 있다)
+
+    def _build_location_section(self):
+        tk = self.tk
+        tk.Label(
+            self.settings_page, text="기기 위치 (Home Assistant 기본 제어 구역)",
+            fg="#94a3b8", bg="#0b1220", font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(14, 2))
+        self.location_frame = tk.Frame(self.settings_page, bg="#0b1220")
+        self.location_frame.pack(fill="x")
+        self._locations_shown = None
+
+    def _refresh_locations(self, force=False):
+        """PC와 접속한 기기마다 위치 입력칸을 만든다. 기기 목록이 바뀌었을 때만 다시 그린다."""
+        from tkinter import ttk
+
+        entries = self.brain.location_entries()     # [(이름, 위치, 접속 중인가, 종류)]
+        if not force and entries == self._locations_shown:
+            return
+        self._locations_shown = entries
+        for child in self.location_frame.winfo_children():
+            child.destroy()
+        known = list(self.LOCATION_PRESETS)
+        for _name, place, _online, _kind in entries:
+            if place and place not in known:
+                known.append(place)
+        for name, place, online, kind in entries:
+            row = self.tk.Frame(self.location_frame, bg="#0b1220")
+            row.pack(fill="x", pady=2)
+            self.tk.Label(
+                row, text=f"{name}" + (f" ({kind})" if kind else "")
+                + ("" if online else " · 오프라인"),
+                fg="#e5e7eb" if online else "#64748b", bg="#0b1220",
+                font=("Segoe UI", 9), width=18, anchor="w",
+            ).pack(side="left")
+            box = ttk.Combobox(row, values=known, style="Apex.TCombobox", width=12)
+            box.set(place)
+            box.pack(side="left", fill="x", expand=True)
+            apply = lambda _e=None, _n=name, _b=box: self._on_location_set(_n, _b.get())
+            box.bind("<<ComboboxSelected>>", apply)
+            box.bind("<Return>", apply)
+            box.bind("<FocusOut>", apply)
+
+    def _on_location_set(self, name, place):
+        saved = self.brain.set_location(name, place)
+        if saved is not None:
+            self._set_status(f"위치 저장: {name} → {saved}"[:42])
+            self._locations_shown = None        # 다음 갱신에서 값/목록을 다시 맞춘다
 
     def _title_text(self):
         name = getattr(self.brain, "display_name", "")
@@ -306,6 +385,8 @@ class AssistantApp:
             position(self.output_devices, self.brain.output_device))
 
         self._echo_shown = None
+        if hasattr(self, "location_frame"):
+            self._refresh_locations(force=True)
         if hasattr(self, "name_entry"):
             self.name_entry.delete(0, "end")
             self.name_entry.insert(0, self.brain.name)
@@ -313,13 +394,14 @@ class AssistantApp:
         self.title_label.configure(text=self._title_text())
         self._refresh_echo_status()
         self.chat.pack_forget()
-        self.settings_page.pack(
+        self.settings_outer.pack(
             fill="both", expand=True, padx=10, pady=(10, 8), before=self.footer)
+        self.settings_canvas.yview_moveto(0)
         self.settings_button.configure(text="\u2190")
         self.settings_open = True
 
     def _close_settings(self):
-        self.settings_page.pack_forget()
+        self.settings_outer.pack_forget()
         self.chat.pack(
             fill="both", expand=True, padx=10, pady=(10, 8), before=self.footer)
         self.settings_button.configure(text="\u2699")
@@ -569,6 +651,8 @@ class AssistantApp:
         self._check_stalled_response()
         if self.settings_open:      # 설정 화면이 열려 있으면 Echo 상태를 실시간 갱신
             self._refresh_echo_status()
+            if hasattr(self, "location_frame") and not self._location_focused():
+                self._refresh_locations()
         if self.output_audio_pending and not self.brain.is_playing:
             self.output_audio_pending = False
         if (self.response_complete and not self.output_audio_pending

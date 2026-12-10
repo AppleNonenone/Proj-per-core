@@ -8,9 +8,9 @@ is_playing, level(0~1, 출력 음량), close()
         ("text", "user", str, 기기이름 "PC"|"Echo") ("text", "core", str)
         ("tool", name, args) ("status"|"error", str)
 """
-import asyncio, collections, os, queue, threading, time
+import asyncio, collections, json, os, queue, threading, time
 
-from common.paths import ENV_PATH, MODELS_DIR
+from common.paths import ENV_PATH, LOCATIONS_PATH, MODELS_DIR
 from common.persona import Persona, save_persona_model
 from common.hal import MOTOR_MODELS
 from common.home_assistant import HomeAssistantMCP, load_config
@@ -27,10 +27,9 @@ PLAYBACK_MUTE_SECONDS = 1.2  # 스피커 출력 직후 마이크 무시 시간 (
 POST_SPEECH_QUIET_SECONDS = 1.0  # 내 발화가 끝난 직후 마이크 무시 시간 (잔소리가 새 발화로 잡혀 THINK로 가는 것 방지)
 HA_TOOL_TIMEOUT = 20  # Home Assistant 도구 호출 최대 대기(초)
 _UNSET_AUDIO_DEVICE = object()
-SOURCE_AREA_HINTS = {
-    "device": ("living room (거실)", "bedroom (침실)"),
-    "pc": ("bedroom (침실)", "living room (거실)"),
-}
+# 기본 위치: PC는 침실, 그 밖의 장치(Echo, 원격 어시스턴트)는 거실. 설정에서 기기별로 바꿀 수 있다.
+DEFAULT_LOCATIONS = {"pc": "침실", "device": "거실"}
+AREA_NAMES = {"거실": "living room (거실)", "침실": "bedroom (침실)"}
 SOURCE_LABELS = {"pc": "PC", "device": "Echo"}     # 요청을 보낸 기기 (UI의 "나 (기기)" 표시용)
 DEVICE_PREFIX = "dev:"      # 연결된 장치(Echo, 원격 어시스턴트)의 소스 이름은 "dev:<기기 이름>"
 
@@ -191,6 +190,7 @@ class GeminiLiveBrain:
         self._device_tail_until = 0.0
         self._device_flush = False
         self._device_state = None
+        self._locations = self._load_locations()   # 기기 이름 -> 위치 (PC는 "PC")
         self._detector_factory = None
         self._spare_detector = None      # 미리 읽어 둔 호출어 인식기 (Echo 가 접속하면 넘겨 준다)
 
@@ -277,18 +277,69 @@ class GeminiLiveBrain:
         elif command == "reconnect_ha":
             self.reconnect_home_assistant()
 
+    # ---------- 기기 위치 ----------
+    @staticmethod
+    def _load_locations():
+        try:
+            with open(LOCATIONS_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return {str(k)[:40]: str(v)[:40] for k, v in data.items()
+                if isinstance(data, dict) and str(v).strip()}
+
+    def get_location(self, name):
+        """기기의 위치. 저장된 값이 없으면 기본값(PC: 침실, 그 밖: 거실)."""
+        return self._locations.get(name) or DEFAULT_LOCATIONS["pc" if name == "PC" else "device"]
+
+    def set_location(self, name, place):
+        """기기 위치를 저장한다 (빈 값이면 기본값으로). 저장된 위치를 돌려주고, 실패하면 None."""
+        place = " ".join(str(place).split())[:40]
+        previous = dict(self._locations)
+        if place and place != DEFAULT_LOCATIONS["pc" if name == "PC" else "device"]:
+            self._locations[name] = place
+        else:
+            self._locations.pop(name, None)
+        try:
+            with open(LOCATIONS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self._locations, f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            self._locations = previous
+            self.events.put(("error", f"위치 저장 실패: {e}"))
+            return None
+        return self.get_location(name)
+
+    def location_entries(self):
+        """설정 화면용 목록: [(이름, 위치, 접속 중인가, 종류)] — PC, 접속한 기기, 예전에 저장한 기기 순."""
+        device = self._device
+        online = device.device_names if device is not None else []
+        names = ["PC"] + online + [
+            n for n in self._locations if n != "PC" and n not in online]
+        entries = []
+        for name in names:
+            if name == "PC":
+                kind = ""
+            elif device is not None and device.is_connected(name):
+                kind = "" if device.kind_of(name) == "assistant" else "Echo"
+            else:
+                kind = ""
+            entries.append((name, self.get_location(name), name == "PC" or name in online, kind))
+        return entries
+
     def _announce_source(self, source):
         """이번 발화를 보낸 기기를 모델에 알려 기본 제어 구역을 정하게 한다."""
         loop = self._loop
         if loop is None or self._mic_q is None:
             return
-        near, other = SOURCE_AREA_HINTS.get(
-            "device" if source.startswith(DEVICE_PREFIX) else source,
-            SOURCE_AREA_HINTS["pc"])
+        name = "PC" if source == "pc" else source[len(DEVICE_PREFIX):]
+        place = self.get_location(name)
+        near = AREA_NAMES.get(place, place)
+        others = [label for key, label in AREA_NAMES.items() if key != place]
+        other = f"the {others[0]}" if place in AREA_NAMES and others else "other areas"
         note = (
             f"[context: this request comes from the {self._source_label(source)} "
             f"device located in the {near}. For Home Assistant control, default to "
-            f"devices in the {near} only. Control the {other} too only if the user "
+            f"devices in the {near} only. Control {other} too only if the user "
             f"explicitly names it or asks for everywhere/all rooms.]")
         loop.call_soon_threadsafe(self._enqueue, ("context", note))
 
@@ -1139,15 +1190,14 @@ def live_session_config(
         "requests. Complete all requested Home Assistant calls before giving "
         "one combined summary; never repeat confirmations. Report tool failures "
         "once without claiming success. One brief quip is fine, but avoid tangents. "
-        "Device location rule: requests from the Echo device are made from the "
-        "living room (거실), so by default only control living-room devices; "
-        "requests from the PC are made from the bedroom (침실), so by default "
-        "only control bedroom devices. Each turn begins with a [context: ...] "
-        "note saying which device the request came from. Only also control the "
-        "other room when the user explicitly names it or says all/everywhere "
-        "(e.g. 'bedroom lights too', '침실 불도 꺼줘', '집 전체'). For a vague "
-        "request like 'turn off the lights', act only on the current room's "
-        "lights."
+        "Device location rule: each turn begins with a [context: ...] note naming "
+        "the device the request came from and the room/area that device is in "
+        "(for example the PC in the bedroom (침실), or an assistant or the Echo in "
+        "the living room (거실)). By default only control Home Assistant devices in "
+        "that area. Only also control another area when the user explicitly names "
+        "it or says all/everywhere (e.g. 'bedroom lights too', '침실 불도 꺼줘', "
+        "'집 전체'). For a vague request like 'turn off the lights', act only on "
+        "the current area's lights."
     )
     if persona.korean_name:
         system_instruction += (
