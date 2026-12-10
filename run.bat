@@ -17,6 +17,8 @@ set "PY="
 
 rem Fast path for assistant/remote: when everything is already installed, start right away so the
 rem console window closes immediately (start_remote.vbs / start_assistant.vbs open no window at all).
+if /i "%~1"=="remote" call :ensure_startup remote
+if /i "%~1"=="assistant" call :ensure_startup assistant
 if /i "%~1"=="remote" goto :fast_check
 if /i "%~1"=="assistant" goto :fast_check
 goto :after_fast
@@ -93,8 +95,15 @@ echo   H - Hardware simulator
 echo   A - Windows assistant ^(runs in the system tray^)
 echo   R - Remote assistant ^(connects to the APEX assistant running on the server PC^)
 choice /C HAR /N /M "Choose H, A or R: "
-if errorlevel 3 goto :run_remote
-if errorlevel 2 goto :run_assistant
+if errorlevel 3 goto :menu_remote
+if errorlevel 2 goto :menu_assistant
+goto :run_hardware
+:menu_remote
+call :ensure_startup remote
+goto :run_remote
+:menu_assistant
+call :ensure_startup assistant
+goto :run_assistant
 
 :run_hardware
 "%VENV_PY%" main.py --mode hardware
@@ -116,6 +125,20 @@ exit /b 0
 set "APP_EXIT=%ERRORLEVEL%"
 pause
 exit /b %APP_EXIT%
+
+:ensure_startup
+rem Register the chosen mode to start with Windows (shortcut in the Startup folder), only if missing.
+rem The other mode's shortcut is removed so the two never run together.
+set "SU_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
+set "SU_OTHER=assistant"
+if /i "%~1"=="assistant" set "SU_OTHER=remote"
+if exist "%SU_DIR%\APEX %SU_OTHER%.lnk" del "%SU_DIR%\APEX %SU_OTHER%.lnk"
+if exist "%SU_DIR%\APEX %~1.lnk" exit /b 0
+set "SU_TARGET=%~dp0start_%~1.vbs"
+set "SU_LNK=%SU_DIR%\APEX %~1.lnk"
+set "SU_WD=%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SU_LNK); $s.TargetPath=$env:WINDIR+'\System32\wscript.exe'; $s.Arguments='//nologo '+[char]34+$env:SU_TARGET+[char]34; $s.WorkingDirectory=$env:SU_WD; $s.Save()" >nul 2>nul
+exit /b 0
 
 :failed
 echo.
