@@ -10,7 +10,7 @@ is_playing, level(0~1, 출력 음량), close()
 """
 import asyncio, collections, json, os, queue, threading, time
 
-from common.paths import ENV_PATH, LOCATIONS_PATH, MODELS_DIR
+from common.paths import ENV_PATH, HA_CACHE_PATH, LOCATIONS_PATH, MODELS_DIR
 from common.persona import Persona, save_persona_model
 from common.hal import MOTOR_MODELS
 from common.home_assistant import HomeAssistantMCP, load_config
@@ -182,6 +182,8 @@ class GeminiLiveBrain:
         self._ha_url = load_config()
         self._ha_change = None
         self._wake_evt = None
+        self._ha = None                  # 앱 수명 동안 유지되는 HA MCP 클라이언트
+        self._ha_tools, self._ha_context, self._ha_aliases = [], "", {}
         self._activity = 0.0
         self._pending_text = queue.Queue()
         # M5 장치(Wi-Fi 마이크/스피커) 연동
@@ -871,6 +873,17 @@ class GeminiLiveBrain:
 
     # ---------- Live API (asyncio 스레드) ----------
     async def _main(self):
+        try:
+            await self._main_loop()
+        finally:
+            if self._ha is not None:
+                try:
+                    await self._ha.close()
+                except Exception:
+                    pass
+                self._ha = None
+
+    async def _main_loop(self):
         loop = asyncio.get_running_loop()
         self._mic_q = asyncio.Queue(maxsize=200)
         self._model_change = asyncio.Event()
@@ -881,15 +894,21 @@ class GeminiLiveBrain:
         self._flush_pending_text()
         self._start_device_server()
         retry_delay = 3
+        self._load_ha_cache()
+        self._ha_change.set()            # 시작 시 한 번 HA 를 불러온다
         while not self._stopping.is_set():
-            ha_client = None
             try:
+                # HA 는 시작 시 / 설정 변경 시 / 도구 호출 오류 시에만 다시 불러온다 (Gemini 와 무관).
+                if self._ha_change.is_set():
+                    self._ha_change.clear()
+                    await self._ha_connect()
                 # 지연 연결: 호출어/텍스트 입력 등 실제 필요가 생길 때만 Live 세션을 연다.
                 if not (self._listening or not self._mic_q.empty()
                         or not self._pending_text.empty()):
                     self.events.put(("status", "대기 중 (호출어를 기다리는 중 · Live 세션 닫힘)"))
                     self._wake_evt.clear()
                     waiters = [asyncio.create_task(self._wake_evt.wait()),
+                               asyncio.create_task(self._ha_change.wait()),
                                asyncio.create_task(self._shutdown.wait())]
                     await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
                     for w in waiters:
@@ -897,35 +916,10 @@ class GeminiLiveBrain:
                     if self._shutdown.is_set():
                         return
                     continue
-                self._ha_change.clear()
-                if self._ha_url:
-                    ha_client = HomeAssistantMCP(
-                        self._ha_url,
-                        lambda message: self.events.put(
-                            ("ha_status", message, False)),
-                    )
-                    try:
-                        await ha_client.connect()
-                    except Exception as e:
-                        await ha_client.close()
-                        ha_client = None
-                        self.events.put(("ha_status", f"MCP 연결 실패: {e}", True))
-                    else:
-                        self.events.put((
-                            "ha_status",
-                            f"연결됨 ({len(ha_client.gemini_tools)}개 도구)"
-                            + (" · 기기/영역 목록 준비됨"
-                               if ha_client.home_assistant_context
-                               else f" · 초기 목록 오류: {ha_client.inventory_error}"),
-                            bool(ha_client.inventory_error),
-                        ))
-                else:
-                    self.events.put(("ha_status", "설정하려면 H 키", False))
                 model = self.model
                 config = live_session_config(
                     model, self.persona,
-                    ha_client.gemini_tools if ha_client is not None else (),
-                    ha_client.home_assistant_context if ha_client is not None else "")
+                    self._ha_tools, self._ha_context)
                 reconnect = False
                 async with self.client.aio.live.connect(model=model, config=config) as session:
                     self.events.put(("status", f"Gemini Live 연결됨 ({model})"))
@@ -933,7 +927,7 @@ class GeminiLiveBrain:
                     self._activity = time.monotonic()
                     tasks = [
                         asyncio.create_task(self._send(session)),
-                        asyncio.create_task(self._recv(session, ha_client)),
+                        asyncio.create_task(self._recv(session)),
                         asyncio.create_task(self._model_change.wait()),
                         asyncio.create_task(self._shutdown.wait()),
                         asyncio.create_task(self._ha_change.wait()),
@@ -943,7 +937,7 @@ class GeminiLiveBrain:
                         done, _ = await asyncio.wait(
                             tasks, return_when=asyncio.FIRST_COMPLETED)
                         if tasks[2] in done or tasks[4] in done:
-                            reconnect = True
+                            reconnect = True        # 모델 변경 / HA 목록 갱신 → 세션 재설정
                         elif tasks[3] not in done:
                             for task in done:
                                 task.result()
@@ -973,9 +967,63 @@ class GeminiLiveBrain:
                 except asyncio.TimeoutError:
                     pass
                 retry_delay = min(retry_delay * 2, 60)   # 지수 백오프로 API 호출 낭비 방지
-            finally:
-                if ha_client is not None:
-                    await ha_client.close()
+
+    def _load_ha_cache(self):
+        try:
+            with open(HA_CACHE_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("url") == self._ha_url:
+                self._ha_tools = data.get("tools", [])
+                self._ha_context = data.get("context", "")
+                self._ha_aliases = data.get("aliases", {})
+        except (OSError, ValueError):
+            pass
+
+    def _save_ha_cache(self):
+        try:
+            tmp = HA_CACHE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"url": self._ha_url, "tools": self._ha_tools,
+                           "context": self._ha_context,
+                           "aliases": self._ha_aliases}, f, ensure_ascii=False)
+            os.replace(tmp, HA_CACHE_PATH)
+        except OSError:
+            pass
+
+    async def _ha_connect(self):
+        """HA MCP 에 (다시) 접속해 도구/기기 목록을 갱신하고 캐시에 저장한다.
+        실패해도 이전(캐시) 목록은 유지한다. Gemini 세션과는 독립적이다."""
+        old, self._ha = self._ha, None
+        if old is not None:
+            try:
+                await old.close()
+            except Exception:
+                pass
+        if not self._ha_url:
+            self.events.put(("ha_status", "설정하려면 H 키", False))
+            return False
+        client = HomeAssistantMCP(
+            self._ha_url,
+            lambda message: self.events.put(("ha_status", message, False)))
+        try:
+            await client.connect()
+        except Exception as e:
+            await client.close()
+            self.events.put(("ha_status", f"MCP 연결 실패: {e}", True))
+            return False
+        self._ha = client
+        self._ha_tools = client.gemini_tools
+        self._ha_aliases = client.tool_aliases
+        if client.home_assistant_context:
+            self._ha_context = client.home_assistant_context   # 실패 시 이전 목록 유지
+        self._save_ha_cache()
+        self.events.put((
+            "ha_status",
+            f"연결됨 ({len(client.gemini_tools)}개 도구)"
+            + (" · 기기/영역 목록 준비됨" if client.home_assistant_context
+               else f" · 초기 목록 오류: {client.inventory_error}"),
+            bool(client.inventory_error)))
+        return True
 
     IDLE_CLOSE_SECONDS = 25
 
@@ -1016,7 +1064,7 @@ class GeminiLiveBrain:
             await session.send_realtime_input(
                 audio=self.types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
-    async def _recv(self, session, ha_client=None):
+    async def _recv(self, session):
         types = self.types
         while True:                       # receive()는 한 턴이 끝나면 종료되므로 반복
             async for r in session.receive():
@@ -1049,17 +1097,28 @@ class GeminiLiveBrain:
                         arguments = dict(fc.args or {})
                         tool_name = fc.name
                         display_name = tool_name
-                        if (ha_client is not None
-                                and tool_name in ha_client.tool_aliases):
-                            remote_name = ha_client.tool_aliases[tool_name]
+                        if tool_name in self._ha_aliases:
+                            remote_name = self._ha_aliases[tool_name]
                             display_name = remote_name
                             self.events.put(("tool", remote_name, arguments))
                             self.events.put((
                                 "ha_status", f"Home Assistant 도구 실행: {remote_name}", False))
                             try:
-                                response = await asyncio.wait_for(
-                                    ha_client.call_tool(remote_name, arguments),
-                                    timeout=HA_TOOL_TIMEOUT)
+                                try:
+                                    if self._ha is None:
+                                        raise ConnectionError("HA 미연결")
+                                    response = await asyncio.wait_for(
+                                        self._ha.call_tool(remote_name, arguments),
+                                        timeout=HA_TOOL_TIMEOUT)
+                                except asyncio.TimeoutError:
+                                    raise
+                                except Exception:
+                                    # 연결이 끊긴 경우에만: 한 번 다시 불러오고 재시도
+                                    if not await self._ha_connect():
+                                        raise
+                                    response = await asyncio.wait_for(
+                                        self._ha.call_tool(remote_name, arguments),
+                                        timeout=HA_TOOL_TIMEOUT)
                                 if "error" in response:
                                     self.events.put((
                                         "ha_status",

@@ -15,3 +15,6 @@ locations.json
 # Device firmware
 m5echo/firmware/*/.pio/
 m5echo/firmware/*/include/config.h
+
+# Home Assistant tool/device list cache
+.ha_cache.json

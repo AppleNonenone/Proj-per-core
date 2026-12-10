@@ -6,4 +6,5 @@ ENV_PATH = os.path.join(ROOT, ".env")
 PERSONA_PATH = os.path.join(ROOT, "persona.json")
 OAUTH_TOKEN_PATH = os.path.join(ROOT, ".ha_mcp_oauth.json")
 MODELS_DIR = os.path.join(ROOT, "models")
+HA_CACHE_PATH = os.path.join(ROOT, ".ha_cache.json")         # HA 도구/기기 목록 캐시
 LOCATIONS_PATH = os.path.join(ROOT, "locations.json")     # 기기별 위치 (설정 화면에서 입력)
