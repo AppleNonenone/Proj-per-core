@@ -71,12 +71,15 @@ if /i "%~1"=="setup" (
 )
 if /i "%~1"=="hardware" goto :run_hardware
 if /i "%~1"=="assistant" goto :run_assistant
+if /i "%~1"=="remote" goto :run_remote
 
 echo.
 echo Select run mode:
 echo   H - Hardware simulator
 echo   A - Windows assistant ^(runs in the system tray^)
-choice /C HA /N /M "Choose H or A: "
+echo   R - Remote assistant ^(connects to the APEX assistant running on the server PC^)
+choice /C HAR /N /M "Choose H, A or R: "
+if errorlevel 3 goto :run_remote
 if errorlevel 2 goto :run_assistant
 
 :run_hardware
@@ -87,6 +90,12 @@ goto :done
 rem Assistant mode runs without a console window: only the tray icon remains.
 rem Errors are written to apex_assistant.log.
 start "" "%VENV_PYW%" main.py --mode assistant
+exit /b 0
+
+:run_remote
+rem Remote assistant: same window as the assistant, but it finds the server PC on the LAN and
+rem sends its requests there. Errors are written to apex_remote.log.
+start "" "%VENV_PYW%" main.py --mode remote
 exit /b 0
 
 :done

@@ -106,6 +106,27 @@ class FakeBrain:
         self.events.put(("error", "텍스트 대화는 Gemini Live 모드에서 사용할 수 있습니다."))
 
 
+# 원격 어시스턴트(assistN)의 UI로 전달하는 이벤트 종류
+FORWARDED_EVENTS = frozenset((
+    "speech_start", "speech_end", "speech_cancel", "audio_start", "turn_done",
+    "text", "tool", "tool_result", "ha_status", "error"))
+
+
+class _TapQueue(queue.Queue):
+    """이벤트 큐: 넣을 때마다 tap(item)도 호출한다 (원격 어시스턴트로 전달하기 위해)."""
+
+    def __init__(self, tap):
+        super().__init__()
+        self._tap = tap
+
+    def put(self, item, block=True, timeout=None):
+        super().put(item, block, timeout)
+        try:
+            self._tap(item)
+        except Exception:
+            pass
+
+
 class GeminiLiveBrain:
     IN_RATE, OUT_RATE, BLOCK = 16000, 24000, 512
 
@@ -121,7 +142,7 @@ class GeminiLiveBrain:
         self.available_models = list(available_models or LIVE_MODEL_CANDIDATES)
         if model not in self.available_models:
             self.available_models.insert(0, model)
-        self.events = queue.Queue()
+        self.events = _TapQueue(self._forward_event)
         self.vad_thr = float(os.getenv("VAD_THRESHOLD", "250"))      # 마이크 감도
         self.half_duplex = os.getenv("HEADPHONES") != "1"            # 스피커 에코 방지
         self._listening = False
@@ -170,6 +191,7 @@ class GeminiLiveBrain:
         self._device_tail_until = 0.0
         self._device_flush = False
         self._device_state = None
+        self._device_label = "Echo"      # 요청을 보낸 장치의 표시 이름 (원격 어시스턴트는 assist1 등)
 
     # ---------- 외부 인터페이스 ----------
     @property
@@ -212,6 +234,30 @@ class GeminiLiveBrain:
         if loop is not None and self._mic_q is not None:
             loop.call_soon_threadsafe(self._flush_pending_text)
 
+    def _source_label(self, source):
+        return self._device_label if source == "device" else SOURCE_LABELS.get(source, source)
+
+    def _forward_event(self, event):
+        """원격 어시스턴트와 대화 중이면 UI 이벤트를 그 어시스턴트에도 보낸다."""
+        device, loop = getattr(self, "_device", None), getattr(self, "_loop", None)
+        if (device is None or loop is None or not self._device_connected
+                or device.device_kind != "assistant" or event[0] not in FORWARDED_EVENTS
+                or "device" not in (self._listen_src, self._out_src)):
+            return
+        message = {"type": "event", "event": list(event)}
+        loop.call_soon_threadsafe(
+            lambda: asyncio.ensure_future(device.send_json(message)))
+
+    def _device_hello_extra(self):
+        return {"model": self.model, "models": list(self.available_models)}
+
+    def _device_on_command(self, name, value):
+        """원격 어시스턴트 설정 화면의 명령 (모델 변경, Home Assistant 재접속)."""
+        if name == "set_model" and isinstance(value, str):
+            self.set_model(value)
+        elif name == "reconnect_ha":
+            self.reconnect_home_assistant()
+
     def _announce_source(self, source):
         """이번 발화를 보낸 기기를 모델에 알려 기본 제어 구역을 정하게 한다."""
         loop = self._loop
@@ -219,7 +265,7 @@ class GeminiLiveBrain:
             return
         near, other = SOURCE_AREA_HINTS.get(source, SOURCE_AREA_HINTS["pc"])
         note = (
-            f"[context: this request comes from the {SOURCE_LABELS.get(source, source)} "
+            f"[context: this request comes from the {self._source_label(source)} "
             f"device located in the {near}. For Home Assistant control, default to "
             f"devices in the {near} only. Control the {other} too only if the user "
             f"explicitly names it or asks for everywhere/all rooms.]")
@@ -412,7 +458,9 @@ class GeminiLiveBrain:
         self._device = DeviceServer(
             token, port, self._device_on_audio, self._device_on_button,
             self._device_on_connection,
-            lambda message: self.events.put(("error", message)))
+            lambda message: self.events.put(("error", message)),
+            on_command=self._device_on_command,
+            hello_extra=self._device_hello_extra)
         self._device_tasks = [
             asyncio.ensure_future(self._device.run()),
             asyncio.ensure_future(self._device_pump()),
@@ -449,10 +497,12 @@ class GeminiLiveBrain:
         with self._pre_roll_lock:
             self._pre_roll["device"].clear()
         if connected:
+            assistant = self._device.device_kind == "assistant"
+            self._device_label = name if assistant else "Echo"
             self.events.put((
                 "status",
-                f"M5 장치 연결됨: {name} (장치를 부르면 장치 스피커로, "
-                "PC를 부르면 PC 스피커로 응답)"))
+                f"{'원격 어시스턴트' if assistant else 'M5 장치'} 연결됨: {name} "
+                "(장치를 부르면 장치 스피커로, PC를 부르면 PC 스피커로 응답)"))
             if self._device_state:
                 asyncio.ensure_future(self._device.send_json(self._device_state))
         else:
@@ -826,7 +876,7 @@ class GeminiLiveBrain:
                     if sc.input_transcription and sc.input_transcription.text:
                         self.events.put((
                             "text", "user", sc.input_transcription.text,
-                            SOURCE_LABELS.get(self._out_src, "")))
+                            self._source_label(self._out_src)))
                     if sc.output_transcription and sc.output_transcription.text:
                         self.events.put(("text", "core", sc.output_transcription.text))
                     if _is_final_turn_complete(sc):

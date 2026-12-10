@@ -83,7 +83,11 @@ class AssistantApp:
         title = tk.Frame(header, bg="#172033")
         title.pack(side="left", fill="both", expand=True)
         tk.Label(
-            title, text=self.persona.name, fg="#e5e7eb", bg="#172033",
+            title,
+            text=self.persona.name + (
+                f" · {self.brain.display_name}"
+                if getattr(self.brain, "display_name", "") else ""),
+            fg="#e5e7eb", bg="#172033",
             font=("Segoe UI", 13, "bold"),
         ).pack(anchor="w", pady=(10, 2))
         self.status = tk.Label(
@@ -155,8 +159,8 @@ class AssistantApp:
         self.ha_button.pack(fill="x")
 
         tk.Label(
-            self.settings_page, text="Echo (M5 장치)", fg="#94a3b8", bg="#0b1220",
-            font=("Segoe UI", 9),
+            self.settings_page, text=self._panel_text("title"), fg="#94a3b8",
+            bg="#0b1220", font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(14, 2))
         echo_row = tk.Frame(self.settings_page, bg="#0b1220")
         echo_row.pack(fill="x")
@@ -168,7 +172,7 @@ class AssistantApp:
             font=("Segoe UI", 10), anchor="w", justify="left", wraplength=240)
         self.echo_label.pack(side="left", fill="x", expand=True)
         self.echo_button = tk.Button(
-            self.settings_page, text="Echo 재연결",
+            self.settings_page, text=self._panel_text("button"),
             command=self._on_echo_reconnect,
             fg="#e5e7eb", bg="#263248", activebackground="#334155",
             activeforeground="#e5e7eb", relief="flat", font=("Segoe UI", 10),
@@ -183,15 +187,24 @@ class AssistantApp:
         "error": ("#fb7185", "서버 오류 (포트를 열지 못함)"),
         "disabled": ("#64748b", "사용 안 함 (APEX_DEVICE_TOKEN 없음)"),
     }
+    DEFAULT_PANEL = {
+        "title": "원격 기기 (Echo / assist)", "button": "기기 재연결",
+        "reconnect": "재연결을 시도합니다. 기기가 몇 초 안에 다시 접속합니다.",
+    }
+
+    def _panel_text(self, key):
+        panel = getattr(self.brain, "device_panel", None) or {}
+        return panel.get(key) or self.DEFAULT_PANEL.get(key) or self.ECHO_STATUS[key][1]
 
     def _refresh_echo_status(self):
         state, name, port = self.brain.device_status()
         if (state, name, port) == self._echo_shown:
             return
         self._echo_shown = (state, name, port)
-        color, text = self.ECHO_STATUS[state]
+        color = self.ECHO_STATUS[state][0]
+        text = self._panel_text(state)
         if state == "connected" and name:
-            text = f"연결됨: {name}"
+            text = f"{text}: {name}"
         if port and state != "disabled":
             text += f" · 포트 {port}"
         self.echo_dot.delete("all")
@@ -202,14 +215,13 @@ class AssistantApp:
 
     def _on_echo_reconnect(self):
         if self.brain.reconnect_device():
-            self._set_status("Echo 재연결 중")
+            self._set_status("재연결 중")
             self._append_message(
-                "Echo", "재연결을 시도합니다. 장치가 몇 초 안에 다시 접속합니다.",
-                "home_assistant")
+                "연결", self._panel_text("reconnect"), "home_assistant")
         else:
-            self._set_status("Echo 사용 안 함", "error")
+            self._set_status("재연결할 수 없음", "error")
             self._append_message(
-                "Echo", "재연결할 수 없습니다: APEX_DEVICE_TOKEN이 설정되어 있지 않습니다.",
+                "연결", "재연결할 수 없습니다: APEX_DEVICE_TOKEN이 설정되어 있지 않습니다.",
                 "system")
 
     def _on_ha_reconnect(self):
