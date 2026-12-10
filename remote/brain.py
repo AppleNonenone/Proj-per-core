@@ -13,8 +13,10 @@ import hmac
 import json
 import os
 import queue
+import socket
 import threading
 import time
+import uuid
 
 from common.brain import read_env
 from common.paths import MODELS_DIR
@@ -24,6 +26,8 @@ IN_RATE, OUT_RATE, BLOCK = 16000, 24000, 512
 BEACON_PORT = 8767
 DEFAULT_PORT = 8766
 PLAYBACK_MUTE_SECONDS = 1.2     # 스피커 출력 직후 호출어 감지를 쉬는 시간 (자기 소리 오인 방지)
+SCAN_INTERVAL = 15.0            # 서버를 못 찾았을 때 서브넷 스캔을 다시 하는 최소 간격(초)
+BEACON_WAIT = 3.0               # 서버 신호를 이 시간 기다려도 없으면 서브넷 스캔을 시작한다
 PREBUFFER_BYTES = int(OUT_RATE * 2 * 0.12)   # 재생 시작 전에 모아 두는 양 (120 ms)
 
 
@@ -76,6 +80,10 @@ class RemoteBrain:
         except ValueError:
             self._server_port = DEFAULT_PORT
         self._last_error = ""
+        self._client_id = uuid.uuid4().hex      # 같은 실행의 재접속인지 서버가 알아보는 표시
+        self._fail_count = 0                    # 연속 접속 실패 횟수 (많으면 서버 IP가 바뀐 것으로 보고 다시 검색)
+        self._last_scan = 0.0
+        self._scanning = False
 
     # ---------- AssistantApp 인터페이스 ----------
     @property
@@ -147,6 +155,8 @@ class RemoteBrain:
             return "disabled", "", 0
         if self._connected:
             return "connected", self._server_host, self._server_port
+        if self._scanning or not self._server_host:
+            return "waiting", "서버 검색 중", self._server_port
         return ("error" if self._last_error else "waiting"), self._server_host, self._server_port
 
     def reconnect_device(self):
@@ -308,17 +318,26 @@ class RemoteBrain:
             return
         beacon = asyncio.ensure_future(self._beacon_listener())
         try:
+            waiting_since = time.monotonic()
             while not self._stopping.is_set():
-                if not self._server_host:
-                    self._set_error("")
-                    await asyncio.sleep(0.5)
-                    continue
+                if not self._server_host or self._fail_count >= 3:
+                    # 서버 신호(비콘)가 없거나 알던 주소로 계속 접속이 안 되면 LAN 을 직접 훑어 찾는다.
+                    if (time.monotonic() - waiting_since >= BEACON_WAIT
+                            and time.monotonic() - self._last_scan >= SCAN_INTERVAL):
+                        await self._scan_for_server()
+                    if not self._server_host:
+                        await asyncio.sleep(0.5)
+                        continue
                 try:
                     await self._session(self._server_host, self._server_port)
+                    self._fail_count = 0
                 except Exception as e:      # 접속 실패/끊김: 잠시 뒤 다시 시도
+                    self._fail_count += 1
                     self._set_error(f"{type(e).__name__}: {e}"[:120])
                 if self._connected:
                     self._connected = False
+                    self._fail_count = 0
+                    waiting_since = time.monotonic()
                     self._listening = False
                     with self._lock:
                         self._play.clear()
@@ -345,7 +364,7 @@ class RemoteBrain:
                 ping_interval=15, ping_timeout=10) as ws:
             await ws.send(json.dumps({
                 "type": "hello", "token": self.token, "device": self.name,
-                "kind": "assistant", "fw": 1}))
+                "kind": "assistant", "id": self._client_id, "fw": 1}))
             self._ws = ws
             while not self._out_q.empty():
                 self._out_q.get_nowait()
@@ -383,7 +402,11 @@ class RemoteBrain:
         kind = data.get("type")
         if kind == "hello_ok":
             self._connected = True
+            self._fail_count = 0
             self._set_error("")
+            if data.get("name") and str(data["name"]) != self.display_name:
+                self.display_name = str(data["name"])       # 서버가 겹치는 이름을 바꿔 줄 수 있다
+                self.device_panel["title"] = f"서버 연결 ({self.display_name})"
             models = data.get("models")
             if isinstance(models, list) and models:
                 self.available_models = [str(m) for m in models]
@@ -395,6 +418,9 @@ class RemoteBrain:
         elif kind == "flush":
             with self._lock:
                 self._play.clear()
+        elif kind == "busy":        # 다른 기기가 대화 중이라 이 호출은 받아 주지 않는다
+            self._listening = False
+            self.events.put(("error", "다른 기기가 서버와 대화 중입니다. 잠시 후 다시 불러 주세요."))
 
     # ---------- 서버 자동 탐색 ----------
     async def _beacon_listener(self):
@@ -406,10 +432,15 @@ class RemoteBrain:
                 outer._on_beacon(data, addr[0])
 
         try:
-            await self._loop.create_datagram_endpoint(
-                Protocol, local_addr=("0.0.0.0", BEACON_PORT), allow_broadcast=True)
-        except OSError as e:
-            self.events.put(("error", f"서버 자동 탐색을 시작할 수 없습니다 (UDP {BEACON_PORT}): {e}"))
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # 같은 PC의 다른 원격 창과 공유
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setblocking(False)
+            sock.bind(("0.0.0.0", BEACON_PORT))
+            await self._loop.create_datagram_endpoint(Protocol, sock=sock)
+        except OSError:
+            # 신호를 못 받아도 서브넷 스캔으로 서버를 찾는다
+            self.events.put(("status", f"서버 신호 수신 불가 (UDP {BEACON_PORT}): 직접 검색으로 대체"))
             return
         await asyncio.Future()
 
@@ -432,3 +463,59 @@ class RemoteBrain:
             self.events.put(("status", f"서버 발견: {host}:{port}"))
             if not self._connected:
                 self._retry.set()
+
+    # ---------- 서브넷 스캔 (비콘이 막혀 있어도 서버를 찾는 대체 수단) ----------
+    @staticmethod
+    def _local_ipv4s():
+        ips = set()
+        try:
+            ips.update(info[4][0] for info in socket.getaddrinfo(
+                socket.gethostname(), None, socket.AF_INET))
+        except OSError:
+            pass
+        try:        # 기본 경로의 IP (패킷은 보내지 않는다)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(("192.0.2.1", 9))
+                ips.add(probe.getsockname()[0])
+        except OSError:
+            pass
+
+        def usable(ip):
+            first, second = int(ip.split(".")[0]), int(ip.split(".")[1])
+            return not (ip.startswith(("127.", "169.254.")) or (first == 100 and 64 <= second <= 127))
+        return sorted(ip for ip in ips if usable(ip))
+
+    async def _scan_for_server(self):
+        """내 PC가 속한 /24 대역에서 서버 포트가 열린 PC를 찾아 접속 대상으로 삼는다."""
+        self._last_scan = time.monotonic()
+        port = self._server_port
+        prefixes = sorted({ip.rsplit(".", 1)[0] for ip in self._local_ipv4s()})
+        if not prefixes:
+            return
+        self._scanning = True
+        self.events.put(("status", f"서버 검색 중 ({', '.join(p + '.x' for p in prefixes)})"))
+        limit = asyncio.Semaphore(256)
+        found = []
+
+        async def probe(ip):
+            async with limit:
+                try:
+                    _reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection(ip, port), 1.5)
+                except (OSError, asyncio.TimeoutError):
+                    return
+                writer.close()
+                found.append(ip)
+
+        try:
+            await asyncio.gather(*(
+                probe(f"{prefix}.{n}") for prefix in prefixes for n in range(1, 255)))
+        finally:
+            self._scanning = False
+        if found:
+            # 이미 알던 주소가 살아 있으면 그대로 두고, 아니면 처음 응답한 PC를 쓴다
+            self._server_host = self._server_host if self._server_host in found else sorted(found)[0]
+            self._fail_count = 0
+            self.events.put(("status", f"서버 발견: {self._server_host}:{port}"))
+        else:
+            self.events.put(("status", f"서버를 찾지 못했습니다. 서버 APEX 실행/방화벽(포트 {port})을 확인하세요."))

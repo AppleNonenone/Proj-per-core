@@ -32,6 +32,7 @@ SOURCE_AREA_HINTS = {
     "pc": ("bedroom (침실)", "living room (거실)"),
 }
 SOURCE_LABELS = {"pc": "PC", "device": "Echo"}     # 요청을 보낸 기기 (UI의 "나 (기기)" 표시용)
+DEVICE_PREFIX = "dev:"      # 연결된 장치(Echo, 원격 어시스턴트)의 소스 이름은 "dev:<기기 이름>"
 
 
 def _make_chime(np, rate):
@@ -149,7 +150,7 @@ class GeminiLiveBrain:
         # 입력 소스("pc" 또는 "device"): 먼저 호출된 쪽이 그 대화의 마이크와 스피커를 가진다.
         self._listen_src = None          # 지금 듣고 있는 소스 (잠든 동안 None)
         self._out_src = "pc"             # 응답을 재생할 소스 (재생이 끝날 때까지 유지)
-        self._pending_src = None         # 장치 버튼 클릭이 UI의 set_listening(True)로 이어질 때 쓰는 표시
+        self._pending_src = None         # 장치 버튼 클릭이 UI의 set_listening(True)로 이어질 때 쓰는 (시각, 소스)
         self._play, self._lock = bytearray(), threading.Lock()
         self._chime = bytearray()
         try:        # Echo 스피커로 보내는 소리 크기 (0.0~1.0, 기본 1.0)
@@ -167,14 +168,13 @@ class GeminiLiveBrain:
         self._in_speech, self._last_voice, self._turn_audio = False, 0.0, False
         self._voice_streak = 0
         self._voiced_blocks = 0
-        self._ignore_until = {"pc": 0.0, "device": 0.0}
+        self._ignore_until = collections.defaultdict(float)
         self._quiet_until = 0.0
         self.level, self.mic_level = 0.0, 0.0
         self.input_device, self.output_device = None, None
         self._audio_started = False
         self._wake_detectors = {}
-        self._pre_roll = {
-            source: collections.deque(maxlen=64) for source in ("pc", "device")}
+        self._pre_roll = collections.defaultdict(lambda: collections.deque(maxlen=64))
         self._pre_roll_lock = threading.Lock()
         self._queue_overflow_reported = False
         self._model_change, self._shutdown = None, None
@@ -186,12 +186,13 @@ class GeminiLiveBrain:
         # M5 장치(Wi-Fi 마이크/스피커) 연동
         self._device = None
         self._device_port = 0
-        self._device_connected = False
-        self._device_buf = bytearray()
+        self._device_port = 0
+        self._device_bufs = {}           # 기기 이름 -> 512샘플 블록으로 자르기 전의 입력 버퍼
         self._device_tail_until = 0.0
         self._device_flush = False
         self._device_state = None
-        self._device_label = "Echo"      # 요청을 보낸 장치의 표시 이름 (원격 어시스턴트는 assist1 등)
+        self._detector_factory = None
+        self._spare_detector = None      # 미리 읽어 둔 호출어 인식기 (Echo 가 접속하면 넘겨 준다)
 
     # ---------- 외부 인터페이스 ----------
     @property
@@ -200,11 +201,16 @@ class GeminiLiveBrain:
         return len(self._play) > 0 or (
             self._device_connected and time.monotonic() < self._device_tail_until)
 
+    @property
+    def _device_connected(self):
+        device = getattr(self, "_device", None)
+        return device is not None and device.connected
+
     def _playing_on(self, source):
         """해당 소스의 스피커로 지금 응답이 재생 중인가 (반이중 에코 방지용)."""
         if source != self._out_src:
             return False
-        if source == "device":
+        if source != "pc":
             return len(self._play) > 0 or time.monotonic() < self._device_tail_until
         return len(self._play) > 0
 
@@ -214,12 +220,13 @@ class GeminiLiveBrain:
             if self._listen_src is None:       # 호출어가 아닌 경로(SPACE, 장치 버튼)로 깨운 경우
                 source = "pc"
                 pending, self._pending_src = self._pending_src, None
-                if (pending is not None and self._device_connected
-                        and time.monotonic() - pending < 1.5):
-                    source = "device"
+                if (pending is not None and time.monotonic() - pending[0] < 1.5
+                        and self._device is not None
+                        and self._device.is_connected(pending[1][len(DEVICE_PREFIX):])):
+                    source = pending[1]
                 self._listen_src = self._out_src = source
                 self._announce_source(source)
-                if source == "device":         # 장치 버튼으로 불러도 호출어처럼 효과음을 낸다
+                if source != "pc":             # 장치 버튼으로 불러도 호출어처럼 효과음을 낸다
                     self._play_wake_chime(source)
         else:
             self._listen_src = None
@@ -235,27 +242,39 @@ class GeminiLiveBrain:
             loop.call_soon_threadsafe(self._flush_pending_text)
 
     def _source_label(self, source):
-        return self._device_label if source == "device" else SOURCE_LABELS.get(source, source)
+        if source.startswith(DEVICE_PREFIX):
+            name = source[len(DEVICE_PREFIX):]
+            device = self._device
+            return name if device is not None and device.kind_of(name) == "assistant" else "Echo"
+        return SOURCE_LABELS.get(source, source)
+
+    def _active_device_name(self):
+        """지금 대화 중인 장치의 이름 (PC가 대화 중이면 None)."""
+        for source in (self._listen_src, self._out_src):
+            if source and source.startswith(DEVICE_PREFIX):
+                return source[len(DEVICE_PREFIX):]
+        return None
 
     def _forward_event(self, event):
         """원격 어시스턴트와 대화 중이면 UI 이벤트를 그 어시스턴트에도 보낸다."""
         device, loop = getattr(self, "_device", None), getattr(self, "_loop", None)
-        if (device is None or loop is None or not self._device_connected
-                or device.device_kind != "assistant" or event[0] not in FORWARDED_EVENTS
-                or "device" not in (self._listen_src, self._out_src)):
+        if device is None or loop is None or event[0] not in FORWARDED_EVENTS:
+            return
+        name = self._active_device_name()
+        if name is None or device.kind_of(name) != "assistant":
             return
         message = {"type": "event", "event": list(event)}
         loop.call_soon_threadsafe(
-            lambda: asyncio.ensure_future(device.send_json(message)))
+            lambda: asyncio.ensure_future(device.send_json(name, message)))
 
     def _device_hello_extra(self):
         return {"model": self.model, "models": list(self.available_models)}
 
-    def _device_on_command(self, name, value):
+    def _device_on_command(self, _name, command, value):
         """원격 어시스턴트 설정 화면의 명령 (모델 변경, Home Assistant 재접속)."""
-        if name == "set_model" and isinstance(value, str):
+        if command == "set_model" and isinstance(value, str):
             self.set_model(value)
-        elif name == "reconnect_ha":
+        elif command == "reconnect_ha":
             self.reconnect_home_assistant()
 
     def _announce_source(self, source):
@@ -263,7 +282,9 @@ class GeminiLiveBrain:
         loop = self._loop
         if loop is None or self._mic_q is None:
             return
-        near, other = SOURCE_AREA_HINTS.get(source, SOURCE_AREA_HINTS["pc"])
+        near, other = SOURCE_AREA_HINTS.get(
+            "device" if source.startswith(DEVICE_PREFIX) else source,
+            SOURCE_AREA_HINTS["pc"])
         note = (
             f"[context: this request comes from the {self._source_label(source)} "
             f"device located in the {near}. For Home Assistant control, default to "
@@ -304,9 +325,11 @@ class GeminiLiveBrain:
                     korean_model_path=korean_model_path,
                     korean_name=self.persona.korean_name)
 
+            self._detector_factory = make_detector
             self._wake_detectors["pc"] = make_detector("pc")
             if read_env("APEX_DEVICE_TOKEN"):
-                self._wake_detectors["device"] = make_detector("device")
+                # Echo 는 서버에서 호출어를 감지한다: 접속 지연이 없게 인식기를 하나 미리 읽어 둔다.
+                self._spare_detector = make_detector("spare")
             names = self.persona.wake_word
             if self._wake_detectors["pc"].korean_enabled:
                 names += f" / {self.persona.korean_name}"
@@ -365,7 +388,7 @@ class GeminiLiveBrain:
         return True
 
     def device_status(self):
-        """Echo 연결 상태: (상태 코드, 장치 이름, 포트).
+        """장치 연결 상태: (상태 코드, 연결된 기기 이름들, 포트).
 
         상태 코드: "disabled"(토큰 없음) | "error"(포트 열기 실패/서버 미시작)
                    | "waiting"(장치 대기 중) | "connected"
@@ -375,11 +398,11 @@ class GeminiLiveBrain:
             return ("disabled" if not read_env("APEX_DEVICE_TOKEN") else "error",
                     "", self._device_port)
         if device.connected:
-            return "connected", device.device_name, device.port
+            return "connected", ", ".join(device.device_names), device.port
         return ("waiting" if device.listening else "error"), "", device.port
 
     def reconnect_device(self):
-        """Echo 연결을 새로 맺는다: 서버가 죽었으면 다시 열고, 연결돼 있으면 끊어 재접속시킨다."""
+        """장치 연결을 새로 맺는다: 서버가 죽었으면 다시 열고, 연결돼 있으면 모두 끊어 재접속시킨다."""
         if not read_env("APEX_DEVICE_TOKEN") or self._loop is None:
             return False
         self._loop.call_soon_threadsafe(self._reconnect_device_async)
@@ -439,11 +462,14 @@ class GeminiLiveBrain:
             self._thread.join(timeout=3)
         self._audio_started = False
         self.close_audio_streams()
-        for detector in self._wake_detectors.values():
+        detectors = list(self._wake_detectors.values())
+        if self._spare_detector is not None:
+            detectors.append(self._spare_detector)
+        for detector in detectors:
             detector.close()
         self.client.close()
 
-    # ---------- M5 장치 (asyncio 스레드) ----------
+    # ---------- 장치: Echo / 원격 어시스턴트 (asyncio 스레드) ----------
     def _start_device_server(self):
         token = read_env("APEX_DEVICE_TOKEN")
         if not token:
@@ -465,9 +491,9 @@ class GeminiLiveBrain:
             asyncio.ensure_future(self._device.run()),
             asyncio.ensure_future(self._device_pump()),
         ]
-        self.events.put(("status", f"M5 장치 대기 중 (포트 {port})"))
+        self.events.put(("status", f"장치 대기 중 (포트 {port})"))
 
-    def _device_on_audio(self, data):
+    def _device_on_audio(self, name, data):
         """장치 마이크 음성(16 kHz, 16-bit)을 PC 마이크와 같은 512샘플 블록으로 처리."""
         step = self.BLOCK * 2
         if self._device_mic_gain != 1.0 and len(data) >= 2:
@@ -475,45 +501,78 @@ class GeminiLiveBrain:
             samples = np.frombuffer(data[:len(data) & ~1], dtype=np.int16).astype(np.float32)
             data = np.clip(samples * self._device_mic_gain, -32768, 32767).astype(
                 np.int16).tobytes()
-        self._device_buf += data
-        while len(self._device_buf) >= step:
-            frame = bytes(self._device_buf[:step])
-            del self._device_buf[:step]
-            self._handle_mic("device", frame, self.BLOCK)
+        buffer = self._device_bufs.setdefault(name, bytearray())
+        buffer += data
+        while len(buffer) >= step:
+            frame = bytes(buffer[:step])
+            del buffer[:step]
+            self._handle_mic(DEVICE_PREFIX + name, frame, self.BLOCK)
 
-    def _device_on_button(self, action):
+    def _device_on_button(self, name, action):
+        source = DEVICE_PREFIX + name
         if action == "hold":           # 길게 누르기: 장치로 재생 중인 응답 중단
-            if self._out_src == "device":
+            if self._out_src == source:
                 with self._lock:
                     self._play.clear()
-            self._device_flush = True
+                self._device_flush = True
         else:
-            self._pending_src = time.monotonic()    # 이어지는 set_listening(True)는 장치 쪽
+            if self._listen_src not in (None, source) or (
+                    self._out_src not in ("pc", source) and self.is_playing):
+                self._notify_busy(name)         # 다른 기기가 대화 중이면 이 호출은 받지 않는다
+                return
+            self._pending_src = (time.monotonic(), source)  # 이어지는 set_listening(True)는 이 장치 쪽
         self.events.put(("button", action))
 
+    def _notify_busy(self, name):
+        loop, device = self._loop, self._device
+        if loop is None or device is None:
+            return
+        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(
+            device.send_json(name, {"type": "busy"})))
+
+    def _make_device_detector(self, name):
+        source = DEVICE_PREFIX + name
+        callback = lambda *args, _s=source, **kwargs: self._on_wake_word(
+            *args, source=_s, **kwargs)
+        detector = self._spare_detector
+        if detector is not None:
+            self._spare_detector = None
+            detector.set_on_wake(callback)
+            return detector
+        if self._detector_factory is not None:
+            return self._detector_factory(source)
+        return None
+
     def _device_on_connection(self, connected, name):
-        self._device_connected = connected
-        self._device_buf.clear()
+        source = DEVICE_PREFIX + name
+        self._device_bufs.pop(name, None)
         with self._pre_roll_lock:
-            self._pre_roll["device"].clear()
+            self._pre_roll.pop(source, None)
         if connected:
-            assistant = self._device.device_kind == "assistant"
-            self._device_label = name if assistant else "Echo"
+            assistant = self._device.kind_of(name) == "assistant"
+            if not assistant and source not in self._wake_detectors:
+                try:        # Echo 는 서버에서 호출어를 감지한다 (원격 어시스턴트는 자기 PC에서 감지)
+                    detector = self._make_device_detector(name)
+                except Exception as e:
+                    detector = None
+                    self.events.put(("error", f"{name} 호출어 감지 준비 실패: {e}"))
+                if detector is not None:
+                    self._wake_detectors[source] = detector
             self.events.put((
                 "status",
                 f"{'원격 어시스턴트' if assistant else 'M5 장치'} 연결됨: {name} "
-                "(장치를 부르면 장치 스피커로, PC를 부르면 PC 스피커로 응답)"))
+                f"(현재 {len(self._device.device_names)}대 · 먼저 부른 기기가 대화를 가짐)"))
             if self._device_state:
-                asyncio.ensure_future(self._device.send_json(self._device_state))
+                asyncio.ensure_future(self._device.send_json(name, self._device_state))
         else:
-            if self._out_src == "device":
+            if self._out_src == source:
                 with self._lock:
                     self._play.clear()
                 self._out_src = "pc"
-            if self._listen_src == "device":    # 대화 중 장치가 끊기면 PC 마이크로 이어간다
+            if self._listen_src == source:      # 대화 중 장치가 끊기면 PC 마이크로 이어간다
                 self._listen_src = "pc"
             self.level = 0.0
-            self.events.put(("status", "M5 장치 연결 끊김 - PC 마이크/스피커만 사용"))
+            self.events.put(("status", f"장치 연결 끊김: {name}"))
 
     async def _device_pump(self):
         """Gemini 음성을 장치로 실시간 속도에 맞춰 보낸다 (장치 버퍼 오버플로 방지)."""
@@ -524,16 +583,18 @@ class GeminiLiveBrain:
             now = time.monotonic()
             due = min(due + (now - last) * self.OUT_RATE * 2, burst_cap)
             last = now
-            if not self._device_connected or self._out_src != "device":
+            source = self._out_src
+            name = source[len(DEVICE_PREFIX):] if source.startswith(DEVICE_PREFIX) else None
+            if name is None or not self._device_connected:
                 due = 0.0
                 if self._device_flush and self._device_connected:
                     self._device_flush = False
-                    await self._device.send_json({"type": "flush"})
+                    await self._device.broadcast_json({"type": "flush"})
                 continue
             if self._device_flush:
                 self._device_flush = False
                 due = 0.0
-                await self._device.send_json({"type": "flush"})
+                await self._device.send_json(name, {"type": "flush"})
             count = int(due) & ~1
             with self._lock:
                 chunk = bytes(self._play[:count])
@@ -543,9 +604,9 @@ class GeminiLiveBrain:
                 continue
             due -= len(chunk)
             self._device_tail_until = now + 0.4
-            self._ignore_until["device"] = now + PLAYBACK_MUTE_SECONDS
+            self._ignore_until[source] = now + PLAYBACK_MUTE_SECONDS
             self.level = min(1.0, self._rms(chunk) / 8000)
-            await self._device.send_audio(self._scale_for_device(chunk))
+            await self._device.send_audio(name, self._scale_for_device(chunk))
 
     def set_device_state(self, state, rgb=None, text=""):
         """UI 상태(sleep/wake/listen/think/speak/error)를 장치에 알린다 (화면이 있는 장치용)."""
@@ -558,7 +619,7 @@ class GeminiLiveBrain:
         loop = self._loop
         if loop is not None and self._device_connected:
             loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(self._device.send_json(message)))
+                lambda: asyncio.ensure_future(self._device.broadcast_json(message)))
 
     # ---------- 오디오 콜백 (PortAudio 스레드) ----------
     def _rms(self, data):
@@ -694,7 +755,7 @@ class GeminiLiveBrain:
 
     def _on_out(self, outdata, frames, t, status):
         n = frames * 2
-        if self._out_src == "device":       # 이 응답은 장치 스피커로 간다 (_device_pump)
+        if self._out_src != "pc":           # 이 응답은 장치 스피커로 간다 (_device_pump)
             outdata[:n] = b"\x00" * n
             return
         with self._lock:
@@ -729,9 +790,10 @@ class GeminiLiveBrain:
         seconds = len(pcm) / (2 * self.OUT_RATE)
         # 효과음이 마이크로 들어가 발화로 오인되지 않도록 재생 시간 동안만 마이크를 막는다.
         self._ignore_until[source] = time.monotonic() + seconds + 0.25
-        if source == "device":
+        if source != "pc":
             loop = self._loop
-            if loop is None or not self._device_connected:
+            name = source[len(DEVICE_PREFIX):]
+            if loop is None or self._device is None or not self._device.is_connected(name):
                 return
             pcm = self._scale_for_device(pcm)
             half = (len(pcm) // 4) * 2          # 장치 버퍼가 넘치지 않게 둘로 나눠 보낸다
@@ -739,7 +801,7 @@ class GeminiLiveBrain:
 
             def send():
                 for part in parts:
-                    asyncio.ensure_future(self._device.send_audio(part))
+                    asyncio.ensure_future(self._device.send_audio(name, part))
             loop.call_soon_threadsafe(send)
         else:
             with self._lock:

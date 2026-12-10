@@ -143,6 +143,10 @@ class WakeWordDetector:
     def korean_enabled(self):
         return any(stream.language == "ko" for stream in self._streams)
 
+    def set_on_wake(self, on_wake):
+        """호출어를 알릴 대상을 바꾼다 (미리 읽어 둔 인식기를 나중에 어느 소스에 붙일 때)."""
+        self._on_wake = on_wake
+
     def submit(self, data, captured_at=None):
         if self._closed:
             return
