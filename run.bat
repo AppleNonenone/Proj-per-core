@@ -103,13 +103,13 @@ goto :done
 :run_assistant
 rem Assistant mode runs without a console window: only the tray icon remains.
 rem Errors are written to apex_assistant.log.
-start "" "%VENV_PYW%" main.py --mode assistant
+start "" wscript //nologo start_assistant.vbs
 exit /b 0
 
 :run_remote
 rem Remote assistant: same window as the assistant, but it finds the server PC on the LAN and
 rem sends its requests there. Errors are written to apex_remote.log.
-start "" "%VENV_PYW%" main.py --mode remote
+start "" wscript //nologo start_remote.vbs
 exit /b 0
 
 :done
