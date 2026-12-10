@@ -56,6 +56,9 @@ class AssistantApp:
             f"APEX - {self._sleep_status()}",
             menu=pystray.Menu(
                 pystray.MenuItem("대화창 열기", self._queue_show, default=True),
+                pystray.MenuItem(
+                    "마이크 음소거", self._queue_mute,
+                    checked=lambda item: getattr(self.brain, "muted", False)),
                 pystray.MenuItem("종료", self._queue_exit),
             ),
         )
@@ -122,6 +125,14 @@ class AssistantApp:
             font=("Segoe UI Symbol", 13), width=3, pady=0,
         )
         self.settings_button.pack(side="right")
+        self.mute_button = tk.Button(
+            self.footer, command=self._toggle_mute,
+            fg="#cbd5e1", bg="#263248", activebackground="#334155",
+            activeforeground="#e5e7eb", relief="flat",
+            font=("Segoe UI Symbol", 12), width=3, pady=0,
+        )
+        self.mute_button.pack(side="right", padx=(0, 6))
+        self._refresh_mute_button()
         self._build_settings_page()
 
     def _build_settings_page(self):
@@ -155,6 +166,14 @@ class AssistantApp:
         self.output_box = self._settings_row(
             ttk, "출력 장치 (스피커)", self._on_output_selected)
         self.model_values, self.input_devices, self.output_devices = [], [], []
+        tk.Label(
+            self.settings_page, text="마이크 음소거", fg="#94a3b8", bg="#0b1220",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(14, 2))
+        self.mute_frame = tk.Frame(self.settings_page, bg="#0b1220")
+        self.mute_frame.pack(fill="x")
+        self._mute_shown = None
+        self._mute_vars = {}
         tk.Label(
             self.settings_page, text="Home Assistant", fg="#94a3b8", bg="#0b1220",
             font=("Segoe UI", 9),
@@ -385,6 +404,8 @@ class AssistantApp:
             position(self.output_devices, self.brain.output_device))
 
         self._echo_shown = None
+        self._mute_shown = None
+        self._refresh_mute_list()
         if hasattr(self, "location_frame"):
             self._refresh_locations(force=True)
         if hasattr(self, "name_entry"):
@@ -435,6 +456,64 @@ class AssistantApp:
     def _queue_show(self, icon, item):
         del icon, item
         self.ui_events.put("show")
+
+    def _queue_mute(self, icon, item):
+        del icon, item
+        self.ui_events.put("mute")
+
+    def _refresh_mute_button(self):
+        muted = getattr(self.brain, "muted", False)
+        self.mute_button.configure(
+            text="\U0001F507" if muted else "\U0001F3A4",
+            bg="#7f1d1d" if muted else "#263248",
+            activebackground="#991b1b" if muted else "#334155")
+
+    def _toggle_mute(self):
+        muted = not getattr(self.brain, "muted", False)
+        self.brain.set_muted(muted)
+        if muted and self.listening_until is not None:
+            self.brain.set_listening(False)      # 듣는 중이었다면 대화 대기를 끝낸다
+            self.listening_until = None
+        self._refresh_mute_button()
+        if hasattr(self, "tray"):
+            self.tray.update_menu()
+        if self._is_asleep():
+            self._set_status(self._sleep_status(), "idle")
+
+    def _refresh_mute_list(self):
+        """설정의 마이크 음소거 목록: 이 PC + 연결된 기기들 (바뀐 경우에만 다시 그린다)."""
+        brain, tk = self.brain, self.tk
+        devices = sorted(brain.connected_devices()) if hasattr(
+            brain, "connected_devices") else []
+        muted_devices = (
+            frozenset(brain.muted_devices()) if hasattr(brain, "muted_devices")
+            else frozenset())
+        signature = (bool(getattr(brain, "muted", False)), tuple(devices),
+                     muted_devices)
+        if signature == self._mute_shown:
+            return
+        self._mute_shown = signature
+        for child in self.mute_frame.winfo_children():
+            child.destroy()
+        rows = [("이 PC 마이크", signature[0], self._toggle_mute)]
+        for name in devices:
+            rows.append((
+                name, name in muted_devices,
+                lambda n=name: brain.set_device_muted(
+                    n, not brain.is_device_muted(n))))
+        for label, muted, handler in rows:
+            var = tk.BooleanVar(value=muted)
+            tk.Checkbutton(
+                self.mute_frame, text=label, variable=var, command=handler,
+                fg="#e5e7eb", bg="#0b1220", selectcolor="#1f2937",
+                activebackground="#0b1220", activeforeground="#e5e7eb",
+                font=("Segoe UI", 10), anchor="w", highlightthickness=0,
+            ).pack(fill="x")
+        if not devices:
+            tk.Label(
+                self.mute_frame, text="연결된 기기 없음", fg="#64748b",
+                bg="#0b1220", font=("Segoe UI", 9), anchor="w",
+            ).pack(fill="x")
 
     def _queue_exit(self, icon, item):
         del icon, item
@@ -501,6 +580,8 @@ class AssistantApp:
         return hex_color(readable_color(rgb))
 
     def _sleep_status(self):
+        if getattr(self.brain, "muted", False):
+            return "마이크 음소거됨 · 호출어를 듣지 않습니다"
         return f"수면 모드 · '{self.persona.wake_word}' 호출 대기"
 
     def _is_asleep(self):
@@ -532,6 +613,17 @@ class AssistantApp:
             self.last_activity = time.monotonic()
         if kind in ("speech_start", "speech_end"):
             self.tool_done_pending = False
+        if kind == "device_mute":
+            name, muted = event[1], event[2]
+            self._append_message(
+                "안내", f"{name} 마이크 {'음소거' if muted else '음소거 해제'}", "system")
+            if (muted and self.listening_until is not None
+                    and self.brain.is_listening_on(name)):
+                self.brain.set_listening(False)     # 첫 클릭이 시작한 대화 대기를 취소
+                self.listening_until = None
+                self.awaiting_response = False
+                self._set_status(self._sleep_status(), "idle")
+            return
         if kind == "wake_word" or (
                 kind == "button" and event[1] == "click" and self._is_asleep()):
             self.brain.set_listening(True)
@@ -638,6 +730,8 @@ class AssistantApp:
                 break
             if command == "show":
                 self.show()
+            elif command == "mute":
+                self._toggle_mute()
             elif command == "exit":
                 self.root.quit()
                 return
@@ -651,6 +745,7 @@ class AssistantApp:
         self._check_stalled_response()
         if self.settings_open:      # 설정 화면이 열려 있으면 Echo 상태를 실시간 갱신
             self._refresh_echo_status()
+            self._refresh_mute_list()
             if hasattr(self, "location_frame") and not self._location_focused():
                 self._refresh_locations()
         if self.output_audio_pending and not self.brain.is_playing:

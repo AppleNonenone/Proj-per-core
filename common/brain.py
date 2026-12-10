@@ -50,6 +50,29 @@ def _make_chime(np, rate):
     return (wave * 32767).astype(np.int16).tobytes()
 
 
+def _make_mute_chimes(np, rate):
+    """마이크 음소거 효과음 (호출 효과음 '따당'과 구분되는 짧은 소리).
+
+    반환: (음소거 켬 = 낮게 내려가는 두 음 '뚜-둑', 음소거 해제 = 높게 올라가는 세 음 '띠리링')
+    """
+    def tone(freq, length, start, total):
+        t = np.arange(int(total * rate)) / rate
+        local = np.clip(t - start, 0, None)
+        env = (t >= start) * np.minimum(1.0, local / 0.004) * np.exp(-local / (length / 2.5))
+        return env * np.sin(2 * np.pi * freq * t)
+
+    def finish(wave):
+        fade = int(0.02 * rate)
+        wave[-fade:] *= np.linspace(1.0, 0.0, fade)
+        wave = wave / max(1e-9, np.max(np.abs(wave))) * 0.3
+        return (wave * 32767).astype(np.int16).tobytes()
+
+    muted = finish(tone(523.3, 0.10, 0.0, 0.26) + tone(349.2, 0.14, 0.09, 0.26))
+    unmuted = finish(tone(784.0, 0.07, 0.0, 0.30) + tone(1046.5, 0.07, 0.07, 0.30)
+                     + tone(1318.5, 0.12, 0.14, 0.30))
+    return muted, unmuted
+
+
 def _is_final_turn_complete(server_content):
     if not server_content.turn_complete:
         return False
@@ -63,6 +86,7 @@ class FakeBrain:
         self.is_playing, self.level, self.mic_level = False, 0.0, 0.0
         self.events = queue.Queue()
         self.listening = False
+        self.muted = False
         self.input_device, self.output_device = None, None
         self.model = model
         self.available_models = list(available_models or LIVE_MODEL_CANDIDATES)
@@ -85,6 +109,11 @@ class FakeBrain:
         if model not in self.available_models:
             self.available_models.append(model)
         self.model = model
+
+    def set_muted(self, on):
+        """마이크 음소거 (가짜 모드에서는 상태만 저장)."""
+        self.muted = bool(on)
+        self.mic_level = 0.0
 
     def reconnect_home_assistant(self): return False
     def device_status(self): return "disabled", "", 0
@@ -146,6 +175,8 @@ class GeminiLiveBrain:
         self.vad_thr = float(os.getenv("VAD_THRESHOLD", "250"))      # 마이크 감도
         self.half_duplex = os.getenv("HEADPHONES") != "1"            # 스피커 에코 방지
         self._listening = False
+        self.muted = False               # 이 PC 마이크만 (기기별 음소거는 _muted_devices)
+        self._muted_devices = set()
         # 입력 소스("pc" 또는 "device"): 먼저 호출된 쪽이 그 대화의 마이크와 스피커를 가진다.
         self._listen_src = None          # 지금 듣고 있는 소스 (잠든 동안 None)
         self._out_src = "pc"             # 응답을 재생할 소스 (재생이 끝날 때까지 유지)
@@ -163,6 +194,8 @@ class GeminiLiveBrain:
         except ValueError:
             self._device_mic_gain = 1.0
         self._chime_pcm = _make_chime(self.np, self.OUT_RATE)
+        self._mute_chime_pcm, self._unmute_chime_pcm = _make_mute_chimes(
+            self.np, self.OUT_RATE)
         self._loop, self._mic_q = None, None
         self._in_speech, self._last_voice, self._turn_audio = False, 0.0, False
         self._voice_streak = 0
@@ -224,6 +257,68 @@ class GeminiLiveBrain:
         loop, evt = self._loop, self._wake_evt
         if loop is not None and evt is not None:
             loop.call_soon_threadsafe(evt.set)
+
+    def set_muted(self, on):
+        """이 PC 마이크 음소거: 켜면 PC 마이크의 호출어 감지와 Gemini 전송을 멈춘다.
+        Echo/원격 어시스턴트 같은 다른 기기는 set_device_muted 로 따로 정한다."""
+        changed = bool(on) != self.muted
+        self.muted = bool(on)
+        self.mic_level = 0.0
+        if changed:
+            self._play_wake_chime(
+                "pc", self._mute_chime_pcm if self.muted else self._unmute_chime_pcm)
+        if self.muted:
+            if (self._listen_src or "pc") == "pc":
+                self._in_speech = False
+                self._voice_streak = 0
+            with self._pre_roll_lock:
+                self._pre_roll["pc"].clear()
+
+    # ---------- 기기별 음소거 ----------
+    MUTED_STATE = {"type": "state", "state": "sleep", "color": [200, 30, 30],
+                   "text": "muted"}
+
+    def connected_devices(self):
+        device = getattr(self, "_device", None)
+        return list(device.device_names) if device is not None else []
+
+    def muted_devices(self):
+        return set(self._muted_devices)
+
+    def is_listening_on(self, name):
+        return self._listening and self._listen_src == DEVICE_PREFIX + name
+
+    def is_device_muted(self, name):
+        return name in self._muted_devices
+
+    def set_device_muted(self, name, on):
+        """기기(Echo, 원격 어시스턴트)의 마이크 음소거. 기기 화면도 빨갛게 바뀐다."""
+        source = DEVICE_PREFIX + name
+        if bool(on) != (name in self._muted_devices):
+            self._play_wake_chime(
+                source, self._mute_chime_pcm if on else self._unmute_chime_pcm)
+        if on:
+            self._muted_devices.add(name)
+        else:
+            self._muted_devices.discard(name)
+        with self._pre_roll_lock:
+            self._pre_roll.pop(source, None)
+        self._device_bufs.pop(name, None)
+        if on and self._listen_src == source:
+            self._in_speech = False
+            self._voice_streak = 0
+        self.events.put(("device_mute", name, bool(on)))
+        loop, device = self._loop, getattr(self, "_device", None)
+        if loop is not None and device is not None and device.is_connected(name):
+            message = self.MUTED_STATE if on else self._device_state
+            if message:
+                loop.call_soon_threadsafe(lambda: asyncio.ensure_future(
+                    device.send_json(name, message)))
+
+    def _source_muted(self, source):
+        if source == "pc":
+            return self.muted
+        return source[len(DEVICE_PREFIX):] in self._muted_devices
 
     def set_listening(self, on):
         self._listening = on
@@ -574,12 +669,20 @@ class GeminiLiveBrain:
 
     def _device_on_button(self, name, action):
         source = DEVICE_PREFIX + name
-        if action == "hold":           # 길게 누르기: 장치로 재생 중인 응답 중단
-            if self._out_src == source:
+        muted = name in self._muted_devices
+        if action == "hold":
+            if not muted and self._out_src == source and self._playing_on(source):
+                # 길게 누르기: 이 장치로 재생 중인 응답 중단
                 with self._lock:
                     self._play.clear()
                 self._device_flush = True
+            else:
+                # 재생 중이 아니면 길게 누르기로 음소거 토글
+                self.set_device_muted(name, not muted)
+                return
         else:
+            if muted:
+                return                  # 음소거 중에는 호출을 받지 않는다 (해제: 길게 누르기)
             if self._listen_src not in (None, source) or (
                     self._out_src not in ("pc", source) and self.is_playing):
                 self._notify_busy(name)         # 다른 기기가 대화 중이면 이 호출은 받지 않는다
@@ -626,8 +729,9 @@ class GeminiLiveBrain:
                 "status",
                 f"{'원격 어시스턴트' if assistant else 'M5 장치'} 연결됨: {name} "
                 f"(현재 {len(self._device.device_names)}대 · 먼저 부른 기기가 대화를 가짐)"))
-            if self._device_state:
-                asyncio.ensure_future(self._device.send_json(name, self._device_state))
+            state = self.MUTED_STATE if name in self._muted_devices else self._device_state
+            if state:
+                asyncio.ensure_future(self._device.send_json(name, state))
         else:
             if self._out_src == source:
                 with self._lock:
@@ -682,8 +786,11 @@ class GeminiLiveBrain:
         self._device_state = message
         loop = self._loop
         if loop is not None and self._device_connected:
-            loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(self._device.broadcast_json(message)))
+            async def send_state():
+                for device_name in self._device.device_names:
+                    if device_name not in self._muted_devices:    # 음소거 기기는 빨간 화면 유지
+                        await self._device.send_json(device_name, message)
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(send_state()))
 
     # ---------- 오디오 콜백 (PortAudio 스레드) ----------
     def _rms(self, data):
@@ -695,6 +802,12 @@ class GeminiLiveBrain:
 
     def _handle_mic(self, source, indata, frames):
         """PC 마이크("pc")와 장치 마이크("device")의 입력을 공통으로 처리한다."""
+        if self._source_muted(source):  # 음소거된 소스(PC 마이크 / 특정 기기)는 처리·전송하지 않는다
+            if source == (self._listen_src or "pc"):
+                self.mic_level = 0.0
+                self._in_speech = False
+                self._voice_streak = 0
+            return
         data = bytes(indata)
         now = time.monotonic()
         captured_at = now - frames / self.IN_RATE
@@ -848,9 +961,9 @@ class GeminiLiveBrain:
         samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32)
         return (samples * self._device_gain).astype(self.np.int16).tobytes()
 
-    def _play_wake_chime(self, source):
-        """호출어를 인식하면 '따당' 소리를 해당 소스의 스피커로 낸다."""
-        pcm = self._chime_pcm
+    def _play_wake_chime(self, source, pcm=None):
+        """호출어를 인식하면 '따당' 소리를 해당 소스의 스피커로 낸다 (pcm 을 주면 그 소리를 낸다)."""
+        pcm = pcm or self._chime_pcm
         seconds = len(pcm) / (2 * self.OUT_RATE)
         # 효과음이 마이크로 들어가 발화로 오인되지 않도록 재생 시간 동안만 마이크를 막는다.
         self._ignore_until[source] = time.monotonic() + seconds + 0.25

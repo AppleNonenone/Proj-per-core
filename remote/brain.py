@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from common.brain import read_env, write_env
+from common.brain import _make_mute_chimes, read_env, write_env
 from common.paths import MODELS_DIR
 
 _UNSET = object()
@@ -37,6 +37,7 @@ class RemoteBrain:
         import sounddevice as sd
 
         self.np, self.sd = np, sd
+        self._mute_chime_pcm, self._unmute_chime_pcm = _make_mute_chimes(np, OUT_RATE)
         self.persona = persona
         self.name = (read_env("APEX_ASSIST_NAME") or "assist1")[:40]
         self.display_name = self.name
@@ -55,6 +56,7 @@ class RemoteBrain:
         }
 
         self._listening = False
+        self.muted = False
         self._play, self._lock = bytearray(), threading.Lock()
         self._started = False           # 재생 버퍼가 차서 재생 중인지
         self._last_audio = 0.0
@@ -116,6 +118,20 @@ class RemoteBrain:
         self.close_audio_streams()
         if self._detector is not None:
             self._detector.close()
+
+    def set_muted(self, on):
+        """마이크 음소거: 켜면 호출어 감지와 서버 전송을 모두 멈춘다."""
+        changed = bool(on) != self.muted
+        self.muted = bool(on)
+        self.mic_level = 0.0
+        if changed:           # 음소거 효과음 (호출 효과음과 다른 소리)
+            with self._lock:
+                self._play += (
+                    self._mute_chime_pcm if self.muted else self._unmute_chime_pcm)
+            self._last_audio = time.monotonic()
+        if self.muted:
+            with self._pre_roll_lock:
+                self._pre_roll.clear()
 
     def set_listening(self, on):
         was, self._listening = self._listening, on
@@ -244,6 +260,9 @@ class RemoteBrain:
         return float(np.sqrt(np.mean(samples ** 2))) if samples.size else 0.0
 
     def _on_mic(self, indata, frames, t, status):
+        if self.muted:
+            self.mic_level = 0.0
+            return
         data = bytes(indata)
         now = time.monotonic()
         self.mic_level = min(1.0, self._rms(data) / 8000)
