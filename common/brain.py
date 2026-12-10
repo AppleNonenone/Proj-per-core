@@ -999,6 +999,23 @@ def _ask_key():
     return (k or "").strip() or None
 
 
+def write_env(name, value):
+    """.env 의 NAME=값 줄을 바꾸거나(없으면 추가) 저장한다. 다른 줄은 그대로 둔다."""
+    lines = []
+    if os.path.exists(ENV_PATH):
+        with open(ENV_PATH, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    entry = f"{name}={value}"
+    for i, line in enumerate(lines):
+        if line.strip().startswith(name + "="):
+            lines[i] = entry
+            break
+    else:
+        lines.append(entry)
+    with open(ENV_PATH, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def read_env(name):
     """환경변수 > .env 파일 순으로 값을 읽음"""
     v = os.getenv(name)

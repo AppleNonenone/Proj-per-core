@@ -82,14 +82,11 @@ class AssistantApp:
 
         title = tk.Frame(header, bg="#172033")
         title.pack(side="left", fill="both", expand=True)
-        tk.Label(
-            title,
-            text=self.persona.name + (
-                f" · {self.brain.display_name}"
-                if getattr(self.brain, "display_name", "") else ""),
+        self.title_label = tk.Label(
+            title, text=self._title_text(),
             fg="#e5e7eb", bg="#172033",
-            font=("Segoe UI", 13, "bold"),
-        ).pack(anchor="w", pady=(10, 2))
+            font=("Segoe UI", 13, "bold"))
+        self.title_label.pack(anchor="w", pady=(10, 2))
         self.status = tk.Label(
             title, text=self._sleep_status(), fg="#5eead4",
             bg="#172033", font=("Segoe UI", 9), wraplength=190,
@@ -158,10 +155,10 @@ class AssistantApp:
         )
         self.ha_button.pack(fill="x")
 
-        tk.Label(
+        self.panel_title = tk.Label(
             self.settings_page, text=self._panel_text("title"), fg="#94a3b8",
-            bg="#0b1220", font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(14, 2))
+            bg="#0b1220", font=("Segoe UI", 9))
+        self.panel_title.pack(anchor="w", pady=(14, 2))
         echo_row = tk.Frame(self.settings_page, bg="#0b1220")
         echo_row.pack(fill="x")
         self.echo_dot = tk.Canvas(
@@ -180,6 +177,36 @@ class AssistantApp:
         )
         self.echo_button.pack(fill="x", pady=(6, 0))
         self._echo_shown = None
+        if hasattr(self.brain, "set_name"):
+            tk.Label(
+                self.settings_page, text="이 기기 이름 (서버에 표시)", fg="#94a3b8",
+                bg="#0b1220", font=("Segoe UI", 9),
+            ).pack(anchor="w", pady=(14, 2))
+            name_row = tk.Frame(self.settings_page, bg="#0b1220")
+            name_row.pack(fill="x")
+            self.name_entry = tk.Entry(
+                name_row, bg="#1f2937", fg="#e5e7eb", insertbackground="#e5e7eb",
+                relief="flat", font=("Segoe UI", 10))
+            self.name_entry.pack(side="left", fill="x", expand=True, ipady=4)
+            self.name_entry.bind("<Return>", lambda _e: self._on_name_apply())
+            tk.Button(
+                name_row, text="변경", command=self._on_name_apply,
+                fg="#e5e7eb", bg="#263248", activebackground="#334155",
+                activeforeground="#e5e7eb", relief="flat", font=("Segoe UI", 10),
+                width=6,
+            ).pack(side="left", padx=(6, 0))
+
+    def _title_text(self):
+        name = getattr(self.brain, "display_name", "")
+        return self.persona.name + (f" · {name}" if name else "")
+
+    def _on_name_apply(self):
+        ok, message = self.brain.set_name(self.name_entry.get())
+        if ok:
+            self.title_label.configure(text=self._title_text())
+            self.panel_title.configure(text=self._panel_text("title"))
+        self._set_status(message[:42], None if ok else "error")
+        self._append_message("연결", message, "home_assistant" if ok else "system")
 
     ECHO_STATUS = {      # 상태 코드 -> (점 색, 표시 문구)
         "connected": ("#4ade80", "연결됨"),
@@ -279,6 +306,11 @@ class AssistantApp:
             position(self.output_devices, self.brain.output_device))
 
         self._echo_shown = None
+        if hasattr(self, "name_entry"):
+            self.name_entry.delete(0, "end")
+            self.name_entry.insert(0, self.brain.name)
+        self.panel_title.configure(text=self._panel_text("title"))
+        self.title_label.configure(text=self._title_text())
         self._refresh_echo_status()
         self.chat.pack_forget()
         self.settings_page.pack(

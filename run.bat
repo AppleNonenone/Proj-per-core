@@ -2,9 +2,9 @@
 setlocal
 cd /d "%~dp0"
 
-rem Usage: run.bat [hardware|assistant|setup]
+rem Usage: run.bat [hardware|assistant|remote|setup]
 rem   (no argument) install what is missing, then ask which mode to run
-rem   hardware / assistant : skip the menu
+rem   hardware / assistant / remote : skip the menu
 rem   setup                : only install packages and the wake-word model
 
 set "MODEL_DIR=models\vosk-model-small-en-us-0.15"
@@ -14,6 +14,20 @@ set "KO_MODEL_ZIP=%TEMP%\vosk-model-small-ko-0.22.zip"
 set "VENV_PY=.venv\Scripts\python.exe"
 set "VENV_PYW=.venv\Scripts\pythonw.exe"
 set "PY="
+
+rem Fast path for assistant/remote: when everything is already installed, start right away so the
+rem console window closes immediately (start_remote.vbs / start_assistant.vbs open no window at all).
+if /i "%~1"=="remote" goto :fast_check
+if /i "%~1"=="assistant" goto :fast_check
+goto :after_fast
+:fast_check
+if not exist "%VENV_PYW%" goto :after_fast
+fc /b requirements.txt ".venv\requirements.installed" >nul 2>nul
+if errorlevel 1 goto :after_fast
+if not exist "%MODEL_DIR%\conf\model.conf" goto :after_fast
+if /i "%~1"=="remote" goto :run_remote
+goto :run_assistant
+:after_fast
 
 rem Try each candidate by actually running it. A bare "python" on PATH can be the
 rem Microsoft Store placeholder, which exists but is not a real Python.

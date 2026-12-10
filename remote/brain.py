@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from common.brain import read_env
+from common.brain import read_env, write_env
 from common.paths import MODELS_DIR
 
 _UNSET = object()
@@ -149,6 +149,23 @@ class RemoteBrain:
             return False
         self._send_json({"type": "cmd", "name": "reconnect_ha"})
         return True
+
+    def set_name(self, name):
+        """이 기기의 서버 표시 이름을 바꾼다: .env 에 저장하고 새 이름으로 다시 접속한다. (성공 여부, 메시지)"""
+        name = " ".join(str(name).split())[:40]
+        if not name:
+            return False, "이름을 입력해 주세요."
+        if name == self.name and name == self.display_name:
+            return True, "이미 이 이름을 쓰고 있습니다."
+        try:
+            write_env("APEX_ASSIST_NAME", name)
+        except OSError as e:
+            return False, f".env 저장 실패: {e}"
+        self.name = self.display_name = name
+        self.device_panel["title"] = f"서버 연결 ({name})"
+        self._client_id = uuid.uuid4().hex      # 새 이름으로 새로 등록되게 한다 (서버가 옛 이름을 id 로 기억하므로)
+        self.reconnect_device()
+        return True, f"이름을 '{name}'(으)로 바꿨습니다. 서버에 다시 접속합니다."
 
     def device_status(self):
         if not self.token:
