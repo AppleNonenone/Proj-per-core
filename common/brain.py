@@ -1160,7 +1160,7 @@ class GeminiLiveBrain:
         try:
             from ddgs import DDGS
         except ImportError:
-            self.events.put(("ha_status", "웹 검색: pip install ddgs 필요", True))
+            self.events.put(("status", "웹 검색: pip install ddgs 필요"))
             return {"error": "검색 라이브러리(ddgs)가 설치되지 않음"}
 
         def run():
@@ -1183,12 +1183,12 @@ class GeminiLiveBrain:
             results, errors = await asyncio.wait_for(
                 asyncio.to_thread(run), timeout=SEARCH_TIMEOUT * 2)
         except asyncio.TimeoutError:
-            self.events.put(("ha_status", "웹 검색 시간 초과", True))
+            self.events.put(("status", "웹 검색 시간 초과"))
             return {"error": "검색 시간 초과"}
         if not any(results.values()):
             if errors:
                 detail = str(errors[0])[:120]
-                self.events.put(("ha_status", f"웹 검색 실패: {detail[:80]}", True))
+                self.events.put(("status", f"웹 검색 실패: {detail[:80]}"))
                 return {"error": f"검색 실패: {detail}"}
             return {"error": "검색 결과 없음"}
         return results
