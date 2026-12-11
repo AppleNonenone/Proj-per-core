@@ -26,6 +26,9 @@ MIN_SPEECH_BLOCKS = 8        # 이보다 짧은 소리(약 0.26초)는 잡음/�
 PLAYBACK_MUTE_SECONDS = 1.2  # 스피커 출력 직후 마이크 무시 시간 (에코/잔향 방지)
 POST_SPEECH_QUIET_SECONDS = 1.0  # 내 발화가 끝난 직후 마이크 무시 시간 (잔소리가 새 발화로 잡혀 THINK로 가는 것 방지)
 HA_TOOL_TIMEOUT = 20  # Home Assistant 도구 호출 최대 대기(초)
+SEARCH_TIMEOUT = 8   # 웹 검색 요청당 최대 대기(초)
+SEARCH_RESULTS = 5   # 뉴스/웹 각각 가져올 결과 수
+SEARCH_REGION = "kr-kr"  # 검색 지역(한국어 결과 우선)
 _UNSET_AUDIO_DEVICE = object()
 # 기본 위치: PC는 침실, 그 밖의 장치(Echo, 원격 어시스턴트)는 거실. 설정에서 기기별로 바꿀 수 있다.
 DEFAULT_LOCATIONS = {"pc": "침실", "device": "거실"}
@@ -1177,6 +1180,48 @@ class GeminiLiveBrain:
             await session.send_realtime_input(
                 audio=self.types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
+    async def _web_search(self, query):
+        """뉴스/웹 검색: ddgs(DuckDuckGo, API 키 불필요). 제목·요약 상위 결과를
+        Live 모델에 돌려주면 모델이 핵심만 골라 음성으로 답한다."""
+        query = (query or "").strip()
+        if not query:
+            return {"error": "empty query"}
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            self.events.put(("ha_status", "웹 검색: pip install ddgs 필요", True))
+            return {"error": "검색 라이브러리(ddgs)가 설치되지 않음"}
+
+        def run():
+            d = DDGS(timeout=SEARCH_TIMEOUT)
+            out, errors = {}, []
+            for label, fn in (("news", d.news), ("web", d.text)):
+                try:
+                    items = fn(query, region=SEARCH_REGION, max_results=SEARCH_RESULTS)
+                except Exception as e:      # 한쪽이 막혀도 다른 쪽 결과는 쓴다
+                    errors.append(e)
+                    continue
+                out[label] = [
+                    {"title": i.get("title", ""), "summary": i.get("body", ""),
+                     **({"date": i["date"]} if i.get("date") else {}),
+                     **({"source": i["source"]} if i.get("source") else {})}
+                    for i in items]
+            return out, errors
+
+        try:
+            results, errors = await asyncio.wait_for(
+                asyncio.to_thread(run), timeout=SEARCH_TIMEOUT * 2)
+        except asyncio.TimeoutError:
+            self.events.put(("ha_status", "웹 검색 시간 초과", True))
+            return {"error": "검색 시간 초과"}
+        if not any(results.values()):
+            if errors:
+                detail = str(errors[0])[:120]
+                self.events.put(("ha_status", f"웹 검색 실패: {detail[:80]}", True))
+                return {"error": f"검색 실패: {detail}"}
+            return {"error": "검색 결과 없음"}
+        return results
+
     async def _recv(self, session):
         types = self.types
         while True:                       # receive()는 한 턴이 끝나면 종료되므로 반복
@@ -1244,6 +1289,9 @@ class GeminiLiveBrain:
                                 response = {"error": detail}
                                 self.events.put((
                                     "ha_status", f"MCP 도구 실행 실패: {detail}", True))
+                        elif tool_name == "web_search":
+                            self.events.put(("tool", tool_name, arguments))
+                            response = await self._web_search(arguments.get("query", ""))
                         else:
                             self.events.put(("tool", tool_name, arguments))
                             response = {"result": "ok"}
@@ -1395,6 +1443,17 @@ def live_session_config(
              "position": {"type": "number", "minimum": 0.0, "maximum": 1.0,
                           "description": "Normalized target position from 0.0 to 1.0."},
          }, "required": ["motor_id", "position"]}},
+        {"name": "web_search",
+         "description": (
+             "Search the web for news, current events, or up-to-date facts "
+             "(weather, sports, prices, recent releases). Returns news and "
+             "web results (titles and snippets); pick the "
+             "relevant ones and summarize them aloud. Do not use for home control "
+             "or chit-chat."),
+         "parameters": {"type": "object", "properties": {
+             "query": {"type": "string",
+                       "description": "What to look up, as a natural-language query."},
+         }, "required": ["query"]}},
     ]}]
     if home_assistant_tools:
         tools[0]["function_declarations"].extend(home_assistant_tools)
@@ -1404,6 +1463,10 @@ def live_session_config(
         "Treat the user's following speech as addressed to you. "
         "When asked to move the robot's eye or mechanical parts, use "
         "set_motor_position with the matching motor ID. "
+        "For news, current events or other up-to-date facts you cannot know, call "
+        "web_search and answer from its results in one or two spoken sentences, "
+        "mentioning how recent the news is when dates are given; "
+        "if it returns an error, say you couldn't look it up. "
         "When asked to control Home Assistant, use the matching Home Assistant "
         "MCP tool and report its result accurately. Keep spoken replies concise: "
         "one short sentence for simple requests and at most two for multi-item "

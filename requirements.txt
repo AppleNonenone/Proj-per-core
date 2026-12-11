@@ -9,3 +9,4 @@ vosk
 pystray>=0.19.5
 websockets>=13
 pillow>=10
+ddgs
