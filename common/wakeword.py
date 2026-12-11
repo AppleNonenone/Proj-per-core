@@ -8,6 +8,9 @@ from pathlib import Path
 
 WAKE_WORD = "APEX"
 SAMPLE_RATE = 16000
+# 호출어를 이루는 각 단어의 인식 신뢰도 하한. 높일수록 오인식이 줄고 호출이 까다로워진다.
+MIN_WORD_CONF = 0.85
+MIN_AVG_CONF = 0.92
 _TOKEN = re.compile(r"[a-z]+|[가-힣]+")
 
 
@@ -60,13 +63,17 @@ def contains_wake_word(text, wake_word=WAKE_WORD):
 
 
 def _wake_word_span(result, wake_word):
-    """인식 결과에서 호출어의 (시작, 끝) 초 단위 시각. 찾지 못하면 None."""
+    """인식 결과에서 호출어의 (시작, 끝) 초 단위 시각. 찾지 못하거나 신뢰도가 낮으면 None."""
     recognized = result.get("result", []) or []
     words = [_tokens(token.get("word", "")) for token in recognized]
     for variant in wake_variants(wake_word):
         for index in range(len(words) - len(variant) + 1):
             if words[index:index + len(variant)] == [[word] for word in variant]:
                 try:
+                    confs = [float(recognized[index + i].get("conf", 1.0))
+                             for i in range(len(variant))]
+                    if min(confs) < MIN_WORD_CONF or sum(confs) / len(confs) < MIN_AVG_CONF:
+                        continue
                     return (float(recognized[index]["start"]),
                             float(recognized[index + len(variant) - 1]["end"]))
                 except (KeyError, TypeError, ValueError):

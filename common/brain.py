@@ -1406,7 +1406,9 @@ def live_session_config(
              "Search the web for news, current events, or any up-to-date fact "
              "(sports, prices, recent releases, general questions). Returns news "
              "and web results (titles and snippets); pick the relevant ones and "
-             "summarize them aloud. Not for weather (use Home Assistant), home "
+             "summarize them aloud. Also use it for weather forecasts that are not "
+             "about today (tomorrow, this week, weekend, other dates or cities). "
+             "Not for today's weather (use Home Assistant), home "
              "control, or chit-chat."),
          "parameters": {"type": "object", "properties": {
              "query": {"type": "string",
@@ -1427,8 +1429,10 @@ def live_session_config(
         "if it returns an error, say you couldn't look it up. "
         "Never use Home Assistant tools to search or look things up: Home "
         "Assistant is only for controlling and reading the home's devices, and "
-        "for weather (use its weather information). Everything else that needs "
-        "searching goes through web_search. "
+        "for today's/current weather (use its weather information). Weather for "
+        "any other day (tomorrow, this week, weekend, a date) or other place "
+        "must go straight to web_search without trying Home Assistant first. "
+        "Everything else that needs searching goes through web_search. "
         "When asked to control Home Assistant, use the matching Home Assistant "
         "MCP tool and report its result accurately. Keep spoken replies concise: "
         "one short sentence for simple requests and at most two for multi-item "
