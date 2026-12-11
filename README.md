@@ -1,42 +1,46 @@
-# Core Simulator
+# APEX
 
-## Quick start (Windows)
+A voice assistant built around a robotic eye core. It talks through **Gemini Live**,
+controls **Home Assistant**, searches the web for news and facts, and can also run as
+a 3D hardware simulator. Runs on Windows.
+
+## Quick start
 
 1. Install **Python 3.10 or newer** from <https://www.python.org/downloads/> and
    check **Add python.exe to PATH** during setup.
 2. Get the code: `git clone <repository-url>` (or download the ZIP and extract it).
-3. Double-click **`run.bat`** (or run it from a terminal).
+3. Double-click **`run.bat`** and choose a mode:
+   **H** hardware simulator, **A** tray voice assistant, **R** remote assistant.
    - First run only: it creates `.venv`, installs the packages, and downloads the
-     ~40 MB English wake-word model. This needs an internet connection and a few
-     minutes. Later runs start immediately.
-   - Choose **H** (hardware simulator) or **A** (tray voice assistant).
+     ~40 MB English and ~85 MB Korean wake-word models. This needs an internet
+     connection and a few minutes. If the Korean download fails, only the English
+     wake word is used.
 4. When asked, paste your Gemini API key
    ([get one at Google AI Studio](https://aistudio.google.com/apikey)). It is saved
    to `.env`; you can also copy `.env.example` to `.env` and fill it in yourself.
-   Leave it empty to run in silent demo mode.
+   Leave it empty to run in silent demo mode (`--fake`).
 
-   - It also downloads an ~85 MB Korean wake-word model so you can wake the core by
-     its Korean name too (see "Names and languages"). If that download fails, only
-     the English wake word is used.
-
-Shortcuts: `run.bat hardware`, `run.bat assistant`, or `run.bat setup` (install
-only). Packages are reinstalled automatically when `requirements.txt` changes.
-A working microphone and speaker are needed for voice conversation.
+Shortcuts: `run.bat hardware`, `run.bat assistant`, `run.bat remote`, or
+`run.bat setup` (install only). Packages are reinstalled automatically when
+`requirements.txt` changes. A working microphone and speaker are needed for voice
+conversation.
 
 ## Project layout
 
 The three ways to use APEX live in their own folders; shared code is in `common/`.
 
 ```
-main.py                 entry point (--mode hardware | assistant)
-run.bat                 setup + launcher        start_assistant.vbs   silent tray launcher
+main.py                 entry point (--mode hardware | assistant | remote)
+run.bat                 setup + launcher
+start_assistant.vbs     silent tray launcher    start_remote.vbs   same, for remote mode
 persona.json            name, voice, prompt, eye colours (edit this)
 .env                    API key, Home Assistant, device token (git-ignored)
 
 simulator/              hardware simulator      (3D window + control panel + state machine)
 assistant/              Windows tray voice assistant
+remote/                 remote assistant: another PC that uses this PC's APEX as its server
 m5echo/                 M5Stack Atom EchoS3R:   device_server.py (PC side) + firmware/ (device side)
-common/                 shared: brain.py (Gemini Live), wakeword.py, home_assistant.py,
+common/                 shared: brain.py (Gemini Live, web search), wakeword.py, home_assistant.py,
                         persona.py, hal.py, ui_common.py, paths.py
 models/                 wake-word models downloaded by run.bat (git-ignored)
 ```
@@ -102,7 +106,9 @@ The expanded simulator travel is: pupil radius 6–34 mm; pupil and eye-surround
 panel X/Y targets ±12 mm, central rotation ±12° before the clearance envelope;
 upper/lower handle assemblies pivot together around their modeled X-axis
 bearing lines through ±18°; upper lid up to 32 mm and lower lid up to 16 mm.
-These are visualization ranges, not calibrated hardware limits.
+These are visualization ranges, not calibrated hardware limits. Motor numbers are logical
+channel assignments, not physical GPIO, driver, or servo-angle settings; map and calibrate
+them in the hardware platform implementation to match the selected motors and mechanism.
 
 ## M5Stack Atom EchoS3R as microphone and speaker
 
@@ -153,30 +159,18 @@ so Gemini can complete the turn. Set `VAD_THRESHOLD` to tune microphone sensitiv
 Without an API key (or with `--fake`), `FakeBrain` is silent and does not
 synthesize demo replies.
 
-These are logical channel assignments, not physical GPIO, driver, or servo-angle
-settings. Map and calibrate them in the hardware platform implementation to
-match the selected motors, driver, and mechanism.
+## Hardware simulator
 
-## Setup and run
+`run.bat hardware` (or `.venv\Scripts\python.exe main.py --mode hardware`, the default
+when `--mode` is omitted) opens two windows: a 3D model window (drag to orbit, wheel to
+zoom) and a dark control panel styled like the assistant mode. The simulator uses the
+bundled GLB directly. The panel has Gemini Live model, microphone and speaker
+drop-downs, signal meters, a Home Assistant button, and **모터** / **Virtual GPIO**
+tabs. `SPACE` wakes the core, `H` opens the Home Assistant page, and closing either
+window exits the app.
 
-Run `run.bat` to set up the app, then choose the hardware simulator or Windows
-assistant mode. On first run it creates `.venv`, installs the packages in
-`requirements.txt`, and downloads and extracts the English Vosk wake-word model
-to `models/vosk-model-small-en-us-0.15`. Python 3 and an internet connection are
-required for first-time setup. You can also launch a mode directly with
-`.venv\Scripts\python.exe main.py --mode hardware` or
-`.venv\Scripts\python.exe main.py --mode assistant`; hardware mode remains the
-default when `--mode` is omitted. The simulator uses the bundled GLB directly.
-The environment and downloaded wake-word model are excluded from version
-control.
-
-The Gemini API key is requested only when no key is available in the environment
-or `.env`. A key entered at the prompt is saved to `.env` for later runs.
-The simulator opens two windows: a 3D model window (drag to orbit, wheel to
-zoom) and a separate dark control panel styled like the assistant mode. The
-panel has Gemini Live model, microphone and speaker drop-downs, signal meters,
-a Home Assistant button, and **모터** / **Virtual GPIO** tabs. `SPACE` wakes the
-core, `H` opens the Home Assistant page, and closing either window exits the app.
+The Gemini API key is requested only when no key is available in the environment or
+`.env`; a key entered at the prompt is saved to `.env`.
 
 ## Windows assistant mode
 
@@ -195,10 +189,36 @@ remains active for `listen_timeout_seconds` before returning to wake-word
 standby. The window and tray status indicate the microphone/wake-word state.
 The `--fake` option disables live audio and replies.
 
-To start the assistant at Windows login, put a shortcut to `start_assistant.vbs` in the Startup
-folder (`Win+R`, `shell:startup`). If Home Assistant was unreachable at that moment (for example
-the network was not up yet), open **설정** and press **Home Assistant 재접속**; it reconnects with
-the saved `HA_MCP_URL` and also reopens the Gemini session.
+**Start at Windows login.** Choosing assistant mode in `run.bat` (or `run.bat assistant`)
+registers a shortcut to `start_assistant.vbs` in your Startup folder if missing; remote mode
+does the same for `start_remote.vbs` and removes the other one, so the two never run
+together. Delete the `APEX ...` shortcut in `shell:startup` to turn it off. If Home Assistant
+was unreachable at login (for example the network was not up yet), open **설정** and press
+**Home Assistant 재접속**; it reconnects with the saved `HA_MCP_URL` and reopens the Gemini
+session. Errors are written to `apex_assistant.log`.
+
+**Microphone mute.** The mute button in the window footer and the tray menu item
+**마이크 음소거** silence this PC's microphone, with a short chime on each change. Echo and
+remote assistants can be muted individually in **설정**.
+
+## Web search
+
+For news, current events, and any other lookup except weather, Gemini Live calls the
+`web_search` tool instead of Home Assistant (weather still comes from Home Assistant). It queries [`ddgs`](https://pypi.org/project/ddgs/) (DuckDuckGo) for news and web
+results in the Korean region, and Gemini picks the relevant ones and answers aloud. No API
+key or account is needed. Because `ddgs` is not an official API, requests can occasionally
+be rate-limited; the assistant then says it could not look it up and the status line shows
+the reason.
+
+## Remote assistant
+
+`run.bat remote` turns another PC into a microphone and speaker for this PC's APEX. It
+detects the wake word locally, then streams audio to the server PC, which talks to Gemini
+and Home Assistant. Set the **same** `APEX_DEVICE_TOKEN` in `.env` on both PCs, plus a
+unique `APEX_ASSIST_NAME` (`assist1`, `assist2`, ...) on the remote one. The server is found
+automatically on the LAN (UDP beacon on port 8767); `APEX_SERVER_HOST` is only a fallback.
+Several devices can be connected at once; the one that is called first owns the conversation
+until it ends. Errors are written to `apex_remote.log`. See `.env.example` for details.
 
 ## Home Assistant MCP
 

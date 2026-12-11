@@ -50,7 +50,6 @@ def _default_mcp_endpoint(url):
     else:
         return url
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
-    return url
 
 
 def _client_metadata_endpoint(url):

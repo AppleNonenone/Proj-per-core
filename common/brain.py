@@ -132,11 +132,6 @@ class FakeBrain:
             try: out.append(self.events.get_nowait())
             except queue.Empty: return out
 
-    def send_text(self, text):
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("메시지를 입력해 주세요.")
-        self.events.put(("error", "텍스트 대화는 Gemini Live 모드에서 사용할 수 있습니다."))
-
 
 # 원격 어시스턴트(assistN)의 UI로 전달하는 이벤트 종류
 FORWARDED_EVENTS = frozenset((
@@ -221,7 +216,6 @@ class GeminiLiveBrain:
         self._ha = None                  # 앱 수명 동안 유지되는 HA MCP 클라이언트
         self._ha_tools, self._ha_context, self._ha_aliases = [], "", {}
         self._activity = 0.0
-        self._pending_text = queue.Queue()
         # M5 장치(Wi-Fi 마이크/스피커) 연동
         self._device = None
         self._device_port = 0
@@ -343,15 +337,6 @@ class GeminiLiveBrain:
             self._in_speech = False
             self._voice_streak = 0
 
-    def send_text(self, text):
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("메시지를 입력해 주세요.")
-        self._pending_text.put(text.strip())
-        self._touch()
-        loop = self._loop
-        if loop is not None and self._mic_q is not None:
-            loop.call_soon_threadsafe(self._flush_pending_text)
-
     def _source_label(self, source):
         if source.startswith(DEVICE_PREFIX):
             name = source[len(DEVICE_PREFIX):]
@@ -453,14 +438,6 @@ class GeminiLiveBrain:
             f"devices in the {near} only. Control {other} too only if the user "
             f"explicitly names it or asks for everywhere/all rooms.]")
         loop.call_soon_threadsafe(self._enqueue, ("context", note))
-
-    def _flush_pending_text(self):
-        while True:
-            try:
-                text = self._pending_text.get_nowait()
-            except queue.Empty:
-                return
-            self._enqueue(("text", text))
 
     def poll(self, dt):
         out = []
@@ -1007,7 +984,6 @@ class GeminiLiveBrain:
         self._ha_change = asyncio.Event()
         self._wake_evt = asyncio.Event()
         self._loop = loop
-        self._flush_pending_text()
         self._start_device_server()
         retry_delay = 3
         self._load_ha_cache()
@@ -1018,9 +994,8 @@ class GeminiLiveBrain:
                 if self._ha_change.is_set():
                     self._ha_change.clear()
                     await self._ha_connect()
-                # 지연 연결: 호출어/텍스트 입력 등 실제 필요가 생길 때만 Live 세션을 연다.
-                if not (self._listening or not self._mic_q.empty()
-                        or not self._pending_text.empty()):
+                # 지연 연결: 호출어 등 실제 필요가 생길 때만 Live 세션을 연다.
+                if not (self._listening or not self._mic_q.empty()):
                     self.events.put(("status", "대기 중 (호출어를 기다리는 중 · Live 세션 닫힘)"))
                     self._wake_evt.clear()
                     waiters = [asyncio.create_task(self._wake_evt.wait()),
@@ -1148,7 +1123,7 @@ class GeminiLiveBrain:
         while True:
             await asyncio.sleep(5)
             busy = (self._listening or self._turn_audio or len(self._play) > 0
-                    or not self._mic_q.empty() or not self._pending_text.empty())
+                    or not self._mic_q.empty())
             if busy:
                 self._activity = time.monotonic()
             elif time.monotonic() - self._activity > self.IDLE_CLOSE_SECONDS:
@@ -1172,10 +1147,6 @@ class GeminiLiveBrain:
                         turn_complete=False)
                 except Exception as e:
                     self.events.put(("error", f"기기 컨텍스트 전송 실패: {e!r}"))
-                continue
-            if isinstance(chunk, tuple) and chunk[0] == "text":
-                await session.send_client_content(
-                    turns=chunk[1], turn_complete=True)
                 continue
             await session.send_realtime_input(
                 audio=self.types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
@@ -1388,19 +1359,6 @@ def discover_live_models(client):
     return names
 
 
-def pick_model(names):
-    """가능한 Live 모델 중 최신 권장 모델을 우선 선택한다."""
-    normalized = {name.rsplit("/", 1)[-1].lower(): name.rsplit("/", 1)[-1]
-                  for name in names if name}
-    for candidate in LIVE_MODEL_CANDIDATES:
-        if candidate in normalized:
-            return normalized[candidate]
-    for name in normalized.values():
-        if "live" in name.lower() or "native-audio" in name.lower():
-            return name
-    return None
-
-
 def korean_call_forms(name):
     """한국어 이름을 부르는 형태들 (춘식 -> 춘식, 춘식아, 춘식이 / 춘식이 -> 춘식이, 춘식아, 춘식이야)."""
     forms = [name]
@@ -1445,11 +1403,11 @@ def live_session_config(
          }, "required": ["motor_id", "position"]}},
         {"name": "web_search",
          "description": (
-             "Search the web for news, current events, or up-to-date facts "
-             "(weather, sports, prices, recent releases). Returns news and "
-             "web results (titles and snippets); pick the "
-             "relevant ones and summarize them aloud. Do not use for home control "
-             "or chit-chat."),
+             "Search the web for news, current events, or any up-to-date fact "
+             "(sports, prices, recent releases, general questions). Returns news "
+             "and web results (titles and snippets); pick the relevant ones and "
+             "summarize them aloud. Not for weather (use Home Assistant), home "
+             "control, or chit-chat."),
          "parameters": {"type": "object", "properties": {
              "query": {"type": "string",
                        "description": "What to look up, as a natural-language query."},
@@ -1463,10 +1421,14 @@ def live_session_config(
         "Treat the user's following speech as addressed to you. "
         "When asked to move the robot's eye or mechanical parts, use "
         "set_motor_position with the matching motor ID. "
-        "For news, current events or other up-to-date facts you cannot know, call "
-        "web_search and answer from its results in one or two spoken sentences, "
-        "mentioning how recent the news is when dates are given; "
+        "For news, current events or any other lookup of facts you cannot know, "
+        "call web_search and answer from its results in one or two spoken "
+        "sentences, mentioning how recent the news is when dates are given; "
         "if it returns an error, say you couldn't look it up. "
+        "Never use Home Assistant tools to search or look things up: Home "
+        "Assistant is only for controlling and reading the home's devices, and "
+        "for weather (use its weather information). Everything else that needs "
+        "searching goes through web_search. "
         "When asked to control Home Assistant, use the matching Home Assistant "
         "MCP tool and report its result accurately. Keep spoken replies concise: "
         "one short sentence for simple requests and at most two for multi-item "

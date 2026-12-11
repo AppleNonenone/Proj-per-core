@@ -1,21 +1,20 @@
+# Secrets and per-machine settings
 .env
 .ha_mcp_oauth.json
 .ha_mcp_oauth.json.tmp
-.venv/
-__pycache__/
-.vscode/
-models/vosk-model-small-en-us-0.15/
-*.log
-models/vosk-model-small-ko-0.22/
-
-# Local tooling
+.ha_cache.json
+.ha_cache.json.tmp
 locations.json
 .claude/settings.local.json
 
-# Device firmware
-m5echo/firmware/*/.pio/
-m5echo/firmware/*/include/config.h
+# Python / editor / logs
+.venv/
+__pycache__/
+.vscode/
+*.log
 
-# Home Assistant tool/device list cache
-.ha_cache.json
-.ha_cache.json.tmp
+# Wake-word models downloaded by run.bat
+models/
+
+# Device firmware (build output and Wi-Fi/token config)
+m5echo/firmware/*/include/config.h

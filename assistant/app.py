@@ -1,8 +1,6 @@
 """Windows tray assistant with a compact voice window."""
 import queue
 import time
-from pathlib import Path
-
 
 from common.ui_common import (
     apply_dark_styles, hex_color, readable_color, list_audio_devices as _list_audio_devices,
