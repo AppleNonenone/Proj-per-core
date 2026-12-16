@@ -469,6 +469,8 @@ class AssistantApp:
 
     def _toggle_mute(self):
         muted = not getattr(self.brain, "muted", False)
+        old_sleep_status = self._sleep_status()
+        was_playing = self.brain.is_playing     # 음소거 효과음이 재생 상태에 섞이기 전의 값
         self.brain.set_muted(muted)
         message, state = self.status.cget("text"), self.avatar_state
         if muted and self.brain.uses_local_mic():
@@ -476,10 +478,14 @@ class AssistantApp:
             self.brain.set_listening(False)
             self.listening_until = None
             if state in ("listen", "wake"):
-                if self.brain.is_playing:
+                if was_playing:
                     message, state = "음성으로 답변 중", "speak"
                 elif self.awaiting_response:
                     message, state = "응답을 준비하고 있어요", "think"
+                else:
+                    message, state = self._sleep_status(), "idle"
+        if message == old_sleep_status:     # 수면 안내 문구는 음소거 여부에 맞춰 항상 바꾼다
+            message = self._sleep_status()
         if self._is_asleep():
             message, state = self._sleep_status(), "idle"
         self._refresh_mute_button()
