@@ -13,6 +13,7 @@ class AssistantApp:
     THINK_TIMEOUT = 30.0      # 응답 대기 중 아무 신호가 없을 때 포기하는 시간(초)
     TOOL_IDLE_TIMEOUT = 6.0   # 도구 실행 후 추가 응답이 없으면 완료로 보는 시간(초)
     ERROR_COLOR = (251, 113, 133)
+    MUTED_HEX = "#ef4444"     # 마이크 음소거 중에는 눈/상태 글자/트레이를 이 색으로 표시
     # 아바타 상태 -> persona.json eye_colors 키 (H 모드 눈 색과 동일한 색 체계)
     STATE_EYE_KEY = {
         "idle": "sleep", "wake": "wake", "listen": "listen",
@@ -469,14 +470,22 @@ class AssistantApp:
     def _toggle_mute(self):
         muted = not getattr(self.brain, "muted", False)
         self.brain.set_muted(muted)
-        if muted and self.listening_until is not None:
-            self.brain.set_listening(False)      # 듣는 중이었다면 대화 대기를 끝낸다
+        message, state = self.status.cget("text"), self.avatar_state
+        if muted and self.brain.uses_local_mic():
+            # 말하는 중(speech_start 뒤)에는 listening_until 이 None 이어도 두뇌는 듣고 있다.
+            self.brain.set_listening(False)
             self.listening_until = None
+            if state in ("listen", "wake"):
+                if self.brain.is_playing:
+                    message, state = "음성으로 답변 중", "speak"
+                elif self.awaiting_response:
+                    message, state = "응답을 준비하고 있어요", "think"
+        if self._is_asleep() and not self.brain.is_listening:
+            message, state = self._sleep_status(), "idle"
         self._refresh_mute_button()
+        self._set_status(message, state)        # 색을 바로 다시 칠한다
         if hasattr(self, "tray"):
             self.tray.update_menu()
-        if self._is_asleep():
-            self._set_status(self._sleep_status(), "idle")
 
     def _refresh_mute_list(self):
         """설정의 마이크 음소거 목록: 이 PC + 연결된 기기들 (바뀐 경우에만 다시 그린다)."""
@@ -568,6 +577,8 @@ class AssistantApp:
             "sleep" if key == "sleep" else key, rgb, message)
 
     def _avatar_color(self):
+        if getattr(self.brain, "muted", False):
+            return self.MUTED_HEX
         if self.avatar_state == "error":
             rgb = self.ERROR_COLOR
         else:
@@ -590,6 +601,9 @@ class AssistantApp:
             and not self.output_audio_pending
             and not self.brain.is_playing
         )
+
+    def _local_mic_muted(self):
+        return getattr(self.brain, "muted", False) and self.brain.uses_local_mic()
 
     def _finish_response(self):
         self.tool_done_pending = False
@@ -621,6 +635,10 @@ class AssistantApp:
                 self.listening_until = None
                 self.awaiting_response = False
                 self._set_status(self._sleep_status(), "idle")
+            return
+        if (kind in ("wake_word", "speech_start", "speech_end", "speech_cancel")
+                and self._local_mic_muted()):
+            self.brain.set_listening(False)     # 음소거 직전에 쌓인 마이크 이벤트는 버린다
             return
         if kind == "wake_word" or (
                 kind == "button" and event[1] == "click" and self._is_asleep()):
@@ -690,7 +708,7 @@ class AssistantApp:
             if kind == "error":
                 self.awaiting_response = False
                 self.response_complete = False
-                if self.listening_until is None:
+                if self.listening_until is None and not self._local_mic_muted():
                     self.listening_until = (
                         time.monotonic() + self.persona.listen_timeout_seconds)
             is_asleep = (
@@ -757,8 +775,14 @@ class AssistantApp:
                 and not self.output_audio_pending
                 and not self.brain.is_playing
                 and time.monotonic() >= self.listening_until):
+            if self.brain.is_listening:     # 잠든 상태에서 난 오류의 타이머는 소리 없이 정리
+                self.brain.play_sleep_chime()
             self.brain.set_listening(False)
             self.listening_until = None
+            self._set_status(self._sleep_status(), "idle")
+        # 안전장치: 두뇌는 듣지 않고 할 일도 없는데 대화 색이 남아 있으면 수면으로 되돌린다
+        if (self.avatar_state in ("wake", "listen", "think", "speak")
+                and self._is_asleep() and not self.brain.is_listening):
             self._set_status(self._sleep_status(), "idle")
         self.root.after(100, self._poll)
 

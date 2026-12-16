@@ -133,6 +133,16 @@ class RemoteBrain:
             with self._pre_roll_lock:
                 self._pre_roll.clear()
 
+    @property
+    def is_listening(self):
+        return self._listening
+
+    def uses_local_mic(self):
+        return True
+
+    def play_sleep_chime(self):
+        pass        # 수면 효과음은 서버가 이 기기 스피커로 보낸다 (여기서도 내면 두 번 들린다)
+
     def set_listening(self, on):
         was, self._listening = self._listening, on
         if on and not was:          # 호출어가 아닌 경로로 깨운 경우: 서버에 대화 시작을 알린다

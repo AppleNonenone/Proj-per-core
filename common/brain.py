@@ -76,6 +76,21 @@ def _make_mute_chimes(np, rate):
     return muted, unmuted
 
 
+def _make_sleep_chime(np, rate):
+    """수면 진입 효과음 '도-롱-' (솔 -> 도, 부드럽게 내려가는 두 음). 호출/음소거 효과음과 구분된다."""
+    total = 0.7
+    t = np.arange(int(total * rate)) / rate
+    wave = np.zeros_like(t)
+    for freq, start, decay in ((784.0, 0.0, 0.09), (523.3, 0.18, 0.16)):
+        local = np.clip(t - start, 0, None)
+        env = (t >= start) * np.minimum(1.0, local / 0.02) * np.exp(-local / decay)
+        wave += env * np.sin(2 * np.pi * freq * t)
+    fade = int(0.05 * rate)
+    wave[-fade:] *= np.linspace(1.0, 0.0, fade)
+    wave = wave / max(1e-9, np.max(np.abs(wave))) * 0.25
+    return (wave * 32767).astype(np.int16).tobytes()
+
+
 def _is_final_turn_complete(server_content):
     if not server_content.turn_complete:
         return False
@@ -118,6 +133,10 @@ class FakeBrain:
         self.muted = bool(on)
         self.mic_level = 0.0
 
+    @property
+    def is_listening(self): return self.listening
+    def uses_local_mic(self): return True
+    def play_sleep_chime(self): pass
     def reconnect_home_assistant(self): return False
     def device_status(self): return "disabled", "", 0
     def reconnect_device(self): return False
@@ -194,6 +213,7 @@ class GeminiLiveBrain:
         self._chime_pcm = _make_chime(self.np, self.OUT_RATE)
         self._mute_chime_pcm, self._unmute_chime_pcm = _make_mute_chimes(
             self.np, self.OUT_RATE)
+        self._sleep_chime_pcm = _make_sleep_chime(self.np, self.OUT_RATE)
         self._loop, self._mic_q = None, None
         self._in_speech, self._last_voice, self._turn_audio = False, 0.0, False
         self._voice_streak = 0
@@ -336,6 +356,18 @@ class GeminiLiveBrain:
             self._listen_src = None
             self._in_speech = False
             self._voice_streak = 0
+
+    @property
+    def is_listening(self):
+        return self._listening
+
+    def uses_local_mic(self):
+        """지금 대화가 이 PC 마이크를 쓰는가 (장치와 대화 중이면 False)."""
+        return (self._listen_src or "pc") == "pc"
+
+    def play_sleep_chime(self):
+        """대화 대기 시간이 끝나 잠들 때의 효과음. set_listening(False) 전에 불러야 대화하던 기기에서 난다."""
+        self._play_wake_chime(self._listen_src or self._out_src, self._sleep_chime_pcm)
 
     def _source_label(self, source):
         if source.startswith(DEVICE_PREFIX):
