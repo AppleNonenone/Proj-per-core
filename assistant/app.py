@@ -480,7 +480,7 @@ class AssistantApp:
                     message, state = "음성으로 답변 중", "speak"
                 elif self.awaiting_response:
                     message, state = "응답을 준비하고 있어요", "think"
-        if self._is_asleep() and not self.brain.is_listening:
+        if self._is_asleep():
             message, state = self._sleep_status(), "idle"
         self._refresh_mute_button()
         self._set_status(message, state)        # 색을 바로 다시 칠한다
@@ -600,6 +600,7 @@ class AssistantApp:
             and not self.response_complete
             and not self.output_audio_pending
             and not self.brain.is_playing
+            and not self.brain.is_listening    # 말하는 중에는 타이머가 없어도 수면이 아니다
         )
 
     def _local_mic_muted(self):
@@ -615,6 +616,8 @@ class AssistantApp:
                 time.monotonic() + self.persona.listen_timeout_seconds)
             self._set_status(
                 "마이크 대기 중 · 이어서 말씀해도 돼요", "listen")
+        elif self.brain.is_listening:       # 말하는 도중에 앞 응답이 끝난 경우
+            self._set_status("음성 입력 인식 중", "listen")
         else:
             self._set_status(self._sleep_status(), "idle")
 
@@ -782,7 +785,7 @@ class AssistantApp:
             self._set_status(self._sleep_status(), "idle")
         # 안전장치: 두뇌는 듣지 않고 할 일도 없는데 대화 색이 남아 있으면 수면으로 되돌린다
         if (self.avatar_state in ("wake", "listen", "think", "speak")
-                and self._is_asleep() and not self.brain.is_listening):
+                and self._is_asleep()):
             self._set_status(self._sleep_status(), "idle")
         self.root.after(100, self._poll)
 
