@@ -12,7 +12,8 @@ Protocol (version 1), several devices at once (Echo, remote assistants):
                       (+ 어시스턴트용 "name"(확정된 이름), "model", "models")
   PC -> device  text  {"type":"event","event":[...]}             (어시스턴트 UI용 대화/상태 이벤트)
   PC -> device  text  {"type":"busy"}                            (다른 기기가 대화 중이라 호출을 받지 못함)
-  device -> PC  text  {"type":"cmd","name":"set_model"|"reconnect_ha","value":"..."}
+  device -> PC  text  {"type":"cmd","name":"set_model"|"reconnect_ha"|"admin","value":...}
+  PC -> device  text  {"type":"admin","state":{...}|null}        (관리 권한을 받은 어시스턴트에게만)
   여러 기기가 동시에 연결돼 있을 수 있다. 대화(Gemini 세션)는 하나라서, 먼저 호출한 기기가
   끝날 때까지 마이크와 스피커를 가진다. 같은 이름/id 로 다시 접속하면 이전 연결을 대체한다.
   device -> PC  binary  16-bit little-endian mono PCM, 16 kHz   (microphone)

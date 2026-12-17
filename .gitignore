@@ -5,6 +5,7 @@
 .ha_cache.json
 .ha_cache.json.tmp
 locations.json
+device_settings.json
 ha_aliases.json
 .claude/settings.local.json
 

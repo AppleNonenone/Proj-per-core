@@ -11,7 +11,7 @@ is_playing, level(0~1, 출력 음량), close()
 import asyncio, collections, json, os, queue, threading, time
 
 from common import ha_names
-from common.paths import ENV_PATH, HA_CACHE_PATH, LOCATIONS_PATH, MODELS_DIR
+from common.paths import DEVICE_SETTINGS_PATH, ENV_PATH, HA_CACHE_PATH, LOCATIONS_PATH, MODELS_DIR
 from common.persona import Persona, save_persona_model
 from common.hal import MOTOR_MODELS
 from common.home_assistant import HomeAssistantMCP, load_config
@@ -38,6 +38,8 @@ SOURCE_LABELS = {"pc": "PC", "device": "Echo"}     # 요청을 보낸 기기 (UI
 # Echo 는 소리를 낼 때마다 마이크를 끄고 스피커를 켜는데, 그동안 앞부분이 잘린다. 그만큼 무음을 먼저 보낸다.
 DEVICE_LEAD_IN_SECONDS = 0.3
 DEVICE_MAX_MESSAGE_BYTES = 4800     # Echo 펌웨어(WebSockets)는 15 KB 보다 큰 메시지를 받으면 연결을 끊는다
+ECHO_ALERT_MAX_GAIN = 3.3       # 알림음 100% 의 증폭 배율 (원본 최대 진폭이 0.3 이라 잘리지 않는 한계)
+ECHO_ALERT_DEFAULT = 50
 DEVICE_PREFIX = "dev:"      # 연결된 장치(Echo, 원격 어시스턴트)의 소스 이름은 "dev:<기기 이름>"
 
 
@@ -210,6 +212,9 @@ class GeminiLiveBrain:
                 read_env("APEX_DEVICE_VOLUME") or 1.0)))
         except ValueError:
             self._device_gain = 1.0
+        self._settings = self._load_device_settings()     # 관리 권한, Echo 소리 크기
+        self._admin_sent = {}            # 관리 권한 기기 이름 -> 마지막으로 보낸 상태
+        self._admin_checked_at = 0.0
         try:        # Echo 마이크 입력 증폭 배율 (기본 1.0)
             self._device_mic_gain = min(16.0, max(0.1, float(
                 read_env("APEX_DEVICE_MIC_GAIN") or 1.0)))
@@ -405,12 +410,114 @@ class GeminiLiveBrain:
     def _device_hello_extra(self):
         return {"model": self.model, "models": list(self.available_models)}
 
-    def _device_on_command(self, _name, command, value):
+    def _device_on_command(self, name, command, value):
         """원격 어시스턴트 설정 화면의 명령 (모델 변경, Home Assistant 재접속)."""
         if command == "set_model" and isinstance(value, str):
             self.set_model(value)
         elif command == "reconnect_ha":
             self.reconnect_home_assistant()
+        elif command == "admin" and self.is_admin(name) and isinstance(value, dict):
+            self._run_admin_command(value)
+
+    # ---------- 관리 권한 (A 모드에서 원격 어시스턴트에 부여) / Echo 소리 크기 ----------
+    def _load_device_settings(self):
+        try:
+            with open(DEVICE_SETTINGS_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        admins = data.get("admins")
+        settings = {"admins": [str(n) for n in admins] if isinstance(admins, list) else []}
+        for key, default in (("voice", round(self._device_gain * 100)),
+                             ("alert", ECHO_ALERT_DEFAULT)):
+            try:
+                settings[key] = min(100, max(0, int(data.get(key, default))))
+            except (TypeError, ValueError):
+                settings[key] = default
+        return settings
+
+    def _save_device_settings(self):
+        try:
+            with open(DEVICE_SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self._settings, f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            self.events.put(("error", f"기기 설정 저장 실패: {e}"))
+
+    def is_admin(self, name):
+        return name in self._settings["admins"]
+
+    def set_admin(self, name, on):
+        admins = [n for n in self._settings["admins"] if n != name]
+        self._settings["admins"] = admins + [name] if on else admins
+        self._save_device_settings()
+
+    def admin_entries(self):
+        """[(이름, 권한 있음, 접속 중)]: 접속한 원격 어시스턴트와 권한을 준 적 있는 기기."""
+        device = self._device
+        online = [n for n in (device.device_names if device is not None else [])
+                  if device.kind_of(n) == "assistant"]
+        names = online + [n for n in self._settings["admins"] if n not in online]
+        return [(n, self.is_admin(n), n in online) for n in names]
+
+    def echo_volumes(self):
+        return {"alert": self._settings["alert"], "voice": self._settings["voice"]}
+
+    def set_echo_volume(self, kind, value):
+        """kind 는 "alert"(알림음) 또는 "voice"(목소리), value 는 0~100."""
+        if kind not in ("alert", "voice"):
+            return
+        try:
+            value = min(100, max(0, int(value)))
+        except (TypeError, ValueError):
+            return
+        if value == self._settings[kind]:
+            return
+        self._settings[kind] = value
+        self._save_device_settings()
+        if kind == "alert":         # 바꾼 크기를 바로 들어 볼 수 있게 효과음을 낸다
+            device = self._device
+            for name in (device.device_names if device is not None else []):
+                source = DEVICE_PREFIX + name
+                if (device.kind_of(name) != "assistant" and name not in self._muted_devices
+                        and not self._playing_on(source)):
+                    self._play_wake_chime(source)
+
+    def admin_snapshot(self):
+        """관리 권한이 있는 원격 어시스턴트의 설정 화면에 보낼 전체 기기 상태."""
+        mutes = [["", "서버 PC 마이크", self.muted]] + [
+            [n, n, n in self._muted_devices] for n in sorted(self.connected_devices())]
+        return {"mutes": mutes, "locations": [list(e) for e in self.location_entries()],
+                "volumes": self.echo_volumes()}
+
+    def _run_admin_command(self, value):
+        action = value.get("action")
+        if action == "mute":
+            name, on = str(value.get("target", "")), bool(value.get("on"))
+            if not name:            # 서버 PC 마이크는 A 모드 화면도 함께 바뀌어야 한다
+                self.events.put(("admin_mute_pc", on))
+            elif name in self.connected_devices():
+                self.set_device_muted(name, on)
+        elif action == "location":
+            name = str(value.get("name", ""))[:40]
+            if name:
+                self.set_location(name, str(value.get("place", "")))
+        elif action == "volume":
+            self.set_echo_volume(value.get("kind"), value.get("value"))
+        elif action == "reconnect":
+            self.reconnect_device()
+
+    async def _sync_admins(self):
+        """관리 권한 기기에 바뀐 상태를 보낸다. 권한이 회수되면 None 을 보낸다."""
+        device = self._device
+        for name in device.device_names:
+            if device.kind_of(name) != "assistant":
+                continue
+            state = self.admin_snapshot() if self.is_admin(name) else None
+            if state == self._admin_sent.get(name):
+                continue
+            self._admin_sent[name] = state
+            await device.send_json(name, {"type": "admin", "state": state})
 
     # ---------- 기기 위치 ----------
     @staticmethod
@@ -695,6 +802,7 @@ class GeminiLiveBrain:
     def _device_on_button(self, name, action, wake=""):
         source = DEVICE_PREFIX + name
         muted = name in self._muted_devices
+        language = "en"
         if action == "hold":
             if not muted and self._out_src == source and self._playing_on(source):
                 # 길게 누르기: 이 장치로 재생 중인 응답 중단
@@ -713,9 +821,12 @@ class GeminiLiveBrain:
                 self._notify_busy(name)         # 다른 기기가 대화 중이면 이 호출은 받지 않는다
                 return
             # 이어지는 set_listening(True)는 이 장치 쪽. 원격 어시스턴트는 호출어도 보낸다.
-            language = "ko" if wake and wake == self.persona.korean_name else "en"
+            # 호출어 없이 누른 Echo 버튼은 춘식이(한국어)를 부른다.
+            echo = self._device is None or self._device.kind_of(name) != "assistant"
+            korean = wake == self.persona.korean_name if wake else echo
+            language = "ko" if korean and self.persona.korean_name else "en"
             self._pending_src = (time.monotonic(), source, language)
-        self.events.put(("button", action, wake))
+        self.events.put(("button", action, wake, language))
 
     def _notify_busy(self, name):
         loop, device = self._loop, self._device
@@ -740,6 +851,7 @@ class GeminiLiveBrain:
     def _device_on_connection(self, connected, name):
         source = DEVICE_PREFIX + name
         self._device_bufs.pop(name, None)
+        self._admin_sent.pop(name, None)
         with self._pre_roll_lock:
             self._pre_roll.pop(source, None)
         if connected:
@@ -776,6 +888,9 @@ class GeminiLiveBrain:
         while True:
             await asyncio.sleep(0.02)
             now = time.monotonic()
+            if self._device_connected and now - self._admin_checked_at > 0.5:
+                self._admin_checked_at = now
+                await self._sync_admins()
             due = min(due + (now - last) * self.OUT_RATE * 2, burst_cap)
             last = now
             source = self._out_src
@@ -804,7 +919,7 @@ class GeminiLiveBrain:
             self._device_tail_until = now + 0.4 + DEVICE_LEAD_IN_SECONDS
             self._ignore_until[source] = now + PLAYBACK_MUTE_SECONDS
             self.level = min(1.0, self._rms(chunk) / 8000)
-            await self._send_device_pcm(name, lead + self._scale_for_device(chunk))
+            await self._send_device_pcm(name, lead + self._scale_for_device(name, chunk))
 
     def _device_lead_in(self, name):
         """Echo 용 앞 무음. 원격 어시스턴트(PC)는 스피커가 늘 켜져 있어 필요 없다."""
@@ -997,12 +1112,19 @@ class GeminiLiveBrain:
         if len(chunk) < n:
             outdata[len(chunk):] = b"\x00" * (n - len(chunk))
 
-    def _scale_for_device(self, pcm):
-        """Echo로 보내는 16-bit PCM의 크기를 APEX_DEVICE_VOLUME 만큼 줄인다."""
-        if self._device_gain >= 1.0 or not pcm:
+    def _scale_for_device(self, name, pcm, alert=False):
+        """장치로 보내는 16-bit PCM 의 크기 조절. Echo 는 설정 화면의 알림음/목소리 크기를,
+        원격 어시스턴트는 APEX_DEVICE_VOLUME 을 쓴다."""
+        if self._device.kind_of(name) == "assistant":
+            gain = self._device_gain
+        elif alert:
+            gain = self._settings["alert"] / 100 * ECHO_ALERT_MAX_GAIN
+        else:
+            gain = self._settings["voice"] / 100
+        if gain == 1.0 or not pcm:
             return pcm
-        samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32)
-        return (samples * self._device_gain).astype(self.np.int16).tobytes()
+        samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32) * gain
+        return self.np.clip(samples, -32768, 32767).astype(self.np.int16).tobytes()
 
     def _play_wake_chime(self, source, pcm=None):
         """호출어를 인식하면 '따당' 소리를 해당 소스의 스피커로 낸다 (pcm 을 주면 그 소리를 낸다)."""
@@ -1017,7 +1139,7 @@ class GeminiLiveBrain:
                 return
             lead = self._device_lead_in(name)
             self._ignore_until[source] += len(lead) / (2 * self.OUT_RATE)
-            data = lead + self._scale_for_device(pcm)
+            data = lead + self._scale_for_device(name, pcm, alert=True)
             loop.call_soon_threadsafe(
                 lambda: asyncio.ensure_future(self._send_device_pcm(name, data)))
         else:

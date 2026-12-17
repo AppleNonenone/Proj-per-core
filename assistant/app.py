@@ -8,6 +8,46 @@ from common.ui_common import (
 )
 
 
+def _round_slider(tk, parent, bg="#0b1220"):
+    """0~100 슬라이더: 양끝이 둥근 막대 위에서 둥근 손잡이를 끈다. tk.Scale 처럼 get/set 을 가진다."""
+    radius, height, margin = 8, 24, 10
+
+    class RoundSlider(tk.Canvas):
+        def __init__(self):
+            super().__init__(parent, height=height, bg=bg, highlightthickness=0,
+                             takefocus=1, cursor="hand2")
+            self.value = 0
+            self.bind("<Configure>", lambda _e: self._draw())
+            self.bind("<ButtonPress-1>", self._drag)
+            self.bind("<B1-Motion>", self._drag)
+            self.bind("<Left>", lambda _e: self.set(self.value - 5))
+            self.bind("<Right>", lambda _e: self.set(self.value + 5))
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = min(100, max(0, int(value)))
+            self._draw()
+
+        def _drag(self, event):
+            self.focus_set()
+            span = max(1, self.winfo_width() - 2 * margin)
+            self.set(round((event.x - margin) / span * 100))
+
+        def _draw(self):
+            self.delete("all")
+            right = max(margin + 1, self.winfo_width() - margin)
+            x, y = margin + (right - margin) * self.value / 100, height / 2
+            self.create_line(margin, y, right, y, width=6, capstyle="round", fill="#263248")
+            if self.value:
+                self.create_line(margin, y, x, y, width=6, capstyle="round", fill="#38bdf8")
+            self.create_oval(x - radius, y - radius, x + radius, y + radius,
+                             fill="#e5e7eb", outline="")
+
+    return RoundSlider()
+
+
 class AssistantApp:
     WIDTH, HEIGHT = 370, 560
     THINK_TIMEOUT = 30.0      # 응답 대기 중 아무 신호가 없을 때 포기하는 시간(초)
@@ -39,6 +79,7 @@ class AssistantApp:
         self.custom_color = None   # set_eye_color 도구로 지정된 색 (listen/speak에 적용)
         self.wake_at = 0.0
         self.woken_by = ""         # 이번 대화를 깨운 호출어 (버튼이면 "버튼")
+        self.woken_korean = False  # 이번 대화의 상대가 한국어 이름(춘식이)인가
         self.last_activity = time.monotonic()
         self.tool_done_pending = False
 
@@ -174,6 +215,10 @@ class AssistantApp:
         self.mute_frame.pack(fill="x")
         self._mute_shown = None
         self._mute_vars = {}
+        if hasattr(self.brain, "set_admin"):
+            self._build_admin_grant_section()
+        if hasattr(self.brain, "set_echo_volume") and not hasattr(self.brain, "admin_state"):
+            self._build_volume_section(self.settings_page)
         tk.Label(
             self.settings_page, text="Home Assistant", fg="#94a3b8", bg="#0b1220",
             font=("Segoe UI", 9),
@@ -209,8 +254,10 @@ class AssistantApp:
         )
         self.echo_button.pack(fill="x", pady=(6, 0))
         self._echo_shown = None
-        if hasattr(self.brain, "location_entries"):
-            self._build_location_section()
+        if hasattr(self.brain, "admin_state"):     # 원격 어시스턴트: 권한이 있을 때만 보인다
+            self._build_admin_section()
+        elif hasattr(self.brain, "location_entries"):
+            self._build_location_section(self.settings_page)
         if hasattr(self.brain, "set_name"):
             tk.Label(
                 self.settings_page, text="이 기기 이름 (서버에 표시)", fg="#94a3b8",
@@ -247,13 +294,122 @@ class AssistantApp:
     # ---------- 기기 위치 (서버 client 전용) ----------
     LOCATION_PRESETS = ("거실", "침실")     # 기본으로 알려진 구역 (그 밖의 구역 이름도 직접 입력할 수 있다)
 
-    def _build_location_section(self):
-        tk = self.tk
-        tk.Label(
-            self.settings_page, text="기기 위치 (Home Assistant 기본 제어 구역)",
-            fg="#94a3b8", bg="#0b1220", font=("Segoe UI", 9),
+    def _section_label(self, parent, text):
+        self.tk.Label(
+            parent, text=text, fg="#94a3b8", bg="#0b1220", font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(14, 2))
-        self.location_frame = tk.Frame(self.settings_page, bg="#0b1220")
+
+    def _check_row(self, parent, text, value, handler):
+        """체크박스 한 줄. handler(새 값) 을 부른다."""
+        var = self.tk.BooleanVar(value=value)
+        self.tk.Checkbutton(
+            parent, text=text, variable=var, command=lambda: handler(var.get()),
+            fg="#e5e7eb", bg="#0b1220", selectcolor="#1f2937",
+            activebackground="#0b1220", activeforeground="#e5e7eb",
+            font=("Segoe UI", 10), anchor="w", highlightthickness=0,
+        ).pack(fill="x")
+
+    # ---------- 관리 권한 부여 (A 모드) ----------
+    def _build_admin_grant_section(self):
+        self._section_label(self.settings_page, "원격 기기 관리 권한 (전체 기기 설정 허용)")
+        self.admin_grant_frame = self.tk.Frame(self.settings_page, bg="#0b1220")
+        self.admin_grant_frame.pack(fill="x")
+        self._admin_grant_shown = None
+
+    def _refresh_admin_grants(self):
+        entries = self.brain.admin_entries()        # [(이름, 권한, 접속 중)]
+        if entries == self._admin_grant_shown:
+            return
+        self._admin_grant_shown = entries
+        for child in self.admin_grant_frame.winfo_children():
+            child.destroy()
+        for name, granted, online in entries:
+            self._check_row(
+                self.admin_grant_frame, name + ("" if online else " · 오프라인"), granted,
+                lambda on, n=name: self.brain.set_admin(n, on))
+        if not entries:
+            self.tk.Label(
+                self.admin_grant_frame, text="연결된 원격 어시스턴트 없음", fg="#64748b",
+                bg="#0b1220", font=("Segoe UI", 9), anchor="w",
+            ).pack(fill="x")
+
+    # ---------- Echo 소리 크기 ----------
+    def _build_volume_section(self, parent):
+        tk = self.tk
+        self._section_label(parent, "Echo 소리 크기")
+        self.volume_scales, self._volume_held = {}, False
+        for kind, label in (("alert", "알림음"), ("voice", "목소리")):
+            row = tk.Frame(parent, bg="#0b1220")
+            row.pack(fill="x")
+            tk.Label(
+                row, text=label, fg="#e5e7eb", bg="#0b1220", font=("Segoe UI", 9),
+                width=7, anchor="w",
+            ).pack(side="left")
+            scale = _round_slider(tk, row)
+            scale.pack(side="left", fill="x", expand=True)
+            scale.bind("<ButtonPress-1>",
+                       lambda _e: setattr(self, "_volume_held", True), add="+")
+            for event in ("<ButtonRelease-1>", "<KeyRelease>"):
+                scale.bind(event, lambda _e, k=kind: self._on_volume_set(k), add="+")
+            self.volume_scales[kind] = scale
+
+    def _on_volume_set(self, kind):
+        self._volume_held = False
+        self.brain.set_echo_volume(kind, self.volume_scales[kind].get())
+
+    def _refresh_volumes(self):
+        volumes = self.brain.echo_volumes()
+        if volumes is None or self._volume_held:
+            return
+        for kind, scale in self.volume_scales.items():
+            if scale.get() != volumes[kind]:
+                scale.set(volumes[kind])
+
+    # ---------- 전체 기기 관리 (R 모드, 권한을 받은 경우) ----------
+    def _build_admin_section(self):
+        tk = self.tk
+        self.admin_holder = tk.Frame(self.settings_page, bg="#0b1220")
+        self.admin_holder.pack(fill="x")
+        tk.Frame(self.admin_holder, bg="#0b1220", height=1).pack()   # 비어도 높이가 줄게 한다
+        self.admin_frame = tk.Frame(self.admin_holder, bg="#0b1220")
+        self._section_label(self.admin_frame, "전체 기기 마이크 음소거 (관리)")
+        self.admin_mute_frame = tk.Frame(self.admin_frame, bg="#0b1220")
+        self.admin_mute_frame.pack(fill="x")
+        self._admin_mute_shown = None
+        self._build_location_section(self.admin_frame)
+        self._build_volume_section(self.admin_frame)
+        tk.Button(
+            self.admin_frame, text="서버의 기기 전체 재연결",
+            command=lambda: self.brain.admin_command("reconnect"),
+            fg="#e5e7eb", bg="#263248", activebackground="#334155",
+            activeforeground="#e5e7eb", relief="flat", font=("Segoe UI", 10), pady=6,
+        ).pack(fill="x", pady=(10, 0))
+
+    def _refresh_admin_section(self):
+        state = self.brain.admin_state
+        if state is None:
+            self.admin_frame.pack_forget()
+            self._admin_mute_shown = self._locations_shown = None
+            return
+        if not self.admin_frame.winfo_manager():
+            self.admin_frame.pack(fill="x")
+        mutes = [tuple(row) for row in state["mutes"]]
+        if mutes != self._admin_mute_shown:
+            self._admin_mute_shown = mutes
+            for child in self.admin_mute_frame.winfo_children():
+                child.destroy()
+            for target, label, muted in mutes:
+                self._check_row(
+                    self.admin_mute_frame, label, muted,
+                    lambda on, t=target: self.brain.set_admin_mute(t, on))
+        if not self._location_focused():
+            self._refresh_locations()
+        self._refresh_volumes()
+
+    def _build_location_section(self, parent):
+        tk = self.tk
+        self._section_label(parent, "기기 위치 (Home Assistant 기본 제어 구역)")
+        self.location_frame = tk.Frame(parent, bg="#0b1220")
         self.location_frame.pack(fill="x")
         self._locations_shown = None
 
@@ -406,8 +562,7 @@ class AssistantApp:
         self._echo_shown = None
         self._mute_shown = None
         self._refresh_mute_list()
-        if hasattr(self, "location_frame"):
-            self._refresh_locations(force=True)
+        self._refresh_management(force=True)
         if hasattr(self, "name_entry"):
             self.name_entry.delete(0, "end")
             self.name_entry.insert(0, self.brain.name)
@@ -420,6 +575,18 @@ class AssistantApp:
         self.settings_canvas.yview_moveto(0)
         self.settings_button.configure(text="\u2190")
         self.settings_open = True
+
+    def _refresh_management(self, force=False):
+        """설정 화면의 관리 항목(권한, 위치, 소리 크기)을 최신 상태로 맞춘다."""
+        if hasattr(self, "admin_frame"):
+            self._refresh_admin_section()
+            return
+        if hasattr(self, "admin_grant_frame"):
+            self._refresh_admin_grants()
+        if hasattr(self, "volume_scales"):
+            self._refresh_volumes()
+        if hasattr(self, "location_frame") and (force or not self._location_focused()):
+            self._refresh_locations(force=force)
 
     def _close_settings(self):
         self.settings_outer.pack_forget()
@@ -635,6 +802,10 @@ class AssistantApp:
             self.last_activity = time.monotonic()
         if kind in ("speech_start", "speech_end"):
             self.tool_done_pending = False
+        if kind == "admin_mute_pc":         # 권한을 받은 원격 어시스턴트의 요청
+            if event[1] != getattr(self.brain, "muted", False):
+                self._toggle_mute()
+            return
         if kind == "device_mute":
             name, muted = event[1], event[2]
             self._append_message(
@@ -661,6 +832,10 @@ class AssistantApp:
                 self.woken_by = event[1]
             else:       # 원격 어시스턴트의 호출은 버튼 신호에 호출어가 실려 온다
                 self.woken_by = (event[2] if len(event) > 2 else "") or "버튼"
+            korean_name = self.persona.korean_name
+            self.woken_korean = bool(korean_name) and (
+                self.woken_by == korean_name
+                or (kind == "button" and len(event) > 3 and event[3] == "ko"))
             self._set_status(
                 (f"'{self.woken_by}' 호출" if self.woken_by != "버튼" else "버튼 호출")
                 + " · 말씀해 주세요", "wake")
@@ -699,9 +874,9 @@ class AssistantApp:
                 self._append_message(
                     f"나 ({origin})" if origin else "나", message, "user")
             else:
-                korean = self.woken_by and self.woken_by == self.persona.korean_name
                 self._append_message(
-                    self.persona.korean_display_name if korean else self.persona.name,
+                    self.persona.korean_display_name if self.woken_korean
+                    else self.persona.name,
                     message, "assistant")
         elif kind == "tool":
             if event[1] == "set_eye_color" and isinstance(event[2], dict):
@@ -782,8 +957,7 @@ class AssistantApp:
         if self.settings_open:      # 설정 화면이 열려 있으면 Echo 상태를 실시간 갱신
             self._refresh_echo_status()
             self._refresh_mute_list()
-            if hasattr(self, "location_frame") and not self._location_focused():
-                self._refresh_locations()
+            self._refresh_management()
         if self.output_audio_pending and not self.brain.is_playing:
             self.output_audio_pending = False
         if (self.response_complete and not self.output_audio_pending

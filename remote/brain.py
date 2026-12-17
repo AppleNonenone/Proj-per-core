@@ -82,6 +82,7 @@ class RemoteBrain:
         except ValueError:
             self._server_port = DEFAULT_PORT
         self._last_error = ""
+        self.admin_state = None                 # 서버가 관리 권한을 주면 전체 기기 상태가 담긴다
         self._client_id = uuid.uuid4().hex      # 같은 실행의 재접속인지 서버가 알아보는 표시
         self._fail_count = 0                    # 연속 접속 실패 횟수 (많으면 서버 IP가 바뀐 것으로 보고 다시 검색)
         self._last_scan = 0.0
@@ -208,6 +209,43 @@ class RemoteBrain:
             return False
         self._loop.call_soon_threadsafe(self._reconnect_now)
         return True
+
+    # ---------- 관리 기능 (A 모드에서 권한을 받은 경우) ----------
+    def admin_command(self, action, **values):
+        if self.admin_state is not None:
+            self._send_json({"type": "cmd", "name": "admin",
+                             "value": {"action": action, **values}})
+
+    def set_admin_mute(self, target, on):
+        if self.admin_state is not None:
+            for row in self.admin_state["mutes"]:
+                if row[0] == target:
+                    row[2] = bool(on)
+            self.admin_command("mute", target=target, on=bool(on))
+
+    def location_entries(self):
+        state = self.admin_state
+        return [tuple(e) for e in state["locations"]] if state is not None else []
+
+    def set_location(self, name, place):
+        if self.admin_state is None:
+            return None
+        for row in self.admin_state["locations"]:
+            if row[0] == name:
+                if place == row[1]:
+                    return None         # 바뀐 것이 없으면 보내지 않는다
+                row[1] = place
+        self.admin_command("location", name=name, place=place)
+        return place
+
+    def echo_volumes(self):
+        state = self.admin_state
+        return dict(state["volumes"]) if state is not None else None
+
+    def set_echo_volume(self, kind, value):
+        if self.admin_state is not None:
+            self.admin_state["volumes"][kind] = int(value)
+            self.admin_command("volume", kind=kind, value=int(value))
 
     # ---------- 호출어 / 오디오 ----------
     def _start_wake_detector(self):
@@ -383,6 +421,7 @@ class RemoteBrain:
                     self._set_error(f"{type(e).__name__}: {e}"[:120])
                 if self._connected:
                     self._connected = False
+                    self.admin_state = None
                     self._fail_count = 0
                     waiting_since = time.monotonic()
                     self._listening = False
@@ -462,6 +501,9 @@ class RemoteBrain:
             self.events.put(("status", f"서버 연결됨: {host} (호출어를 불러 보세요)"))
         elif kind == "event" and isinstance(data.get("event"), list) and data["event"]:
             self.events.put(tuple(data["event"]))
+        elif kind == "admin":
+            state = data.get("state")
+            self.admin_state = state if isinstance(state, dict) else None
         elif kind == "flush":
             with self._lock:
                 self._play.clear()
