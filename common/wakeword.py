@@ -30,6 +30,13 @@ _DECOY_WORDS = """
 """.split()
 
 
+# 영어 호출어가 여러 단어일 때("hey apex") 함께 넣는 짧은 말. 문법에 호출어만 있으면
+# "the apex" 처럼 앞에 다른 소리가 붙은 말까지 "hey apex" 로 끼워 맞춰 인식된다.
+_EN_DECOY_WORDS = """
+a an the and uh um oh at is it to of he she say my ok okay so hay day they play
+""".split()
+
+
 def _tokens(text):
     return _TOKEN.findall(text.lower())
 
@@ -95,7 +102,13 @@ class _Stream:
         if self.model.vosk_model_find_word("[unk]") >= 0:
             # [unk] 가 있는 모델: 호출어만 찾도록 문법을 제한해 가볍고 정확하게 인식한다.
             phrases = self._known_phrases(wake_word)
-            grammar = json.dumps(phrases + ["[unk]"], ensure_ascii=False)
+            parts = list(dict.fromkeys(
+                word for phrase in phrases if " " in phrase for word in phrase.split()))
+            decoys = [
+                word for word in dict.fromkeys(parts + _EN_DECOY_WORDS)
+                if parts and word not in phrases
+                and self.model.vosk_model_find_word(word) >= 0]
+            grammar = json.dumps(phrases + decoys + ["[unk]"], ensure_ascii=False)
             self.recognizer = KaldiRecognizer(self.model, SAMPLE_RATE, grammar)
         else:
             # [unk] 가 없는 모델(한국어 small): 호출어만 문법에 두면 아무 소리나

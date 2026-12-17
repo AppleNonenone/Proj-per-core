@@ -34,6 +34,9 @@ _UNSET_AUDIO_DEVICE = object()
 DEFAULT_LOCATIONS = {"pc": "침실", "device": "거실"}
 AREA_NAMES = {"거실": "living room (거실)", "침실": "bedroom (침실)"}
 SOURCE_LABELS = {"pc": "PC", "device": "Echo"}     # 요청을 보낸 기기 (UI의 "나 (기기)" 표시용)
+# Echo 는 소리를 낼 때마다 마이크를 끄고 스피커를 켜는데, 그동안 앞부분이 잘린다. 그만큼 무음을 먼저 보낸다.
+DEVICE_LEAD_IN_SECONDS = 0.3
+DEVICE_MAX_MESSAGE_BYTES = 4800     # Echo 펌웨어(WebSockets)는 15 KB 보다 큰 메시지를 받으면 연결을 끊는다
 DEVICE_PREFIX = "dev:"      # 연결된 장치(Echo, 원격 어시스턴트)의 소스 이름은 "dev:<기기 이름>"
 
 
@@ -197,7 +200,8 @@ class GeminiLiveBrain:
         # 입력 소스("pc" 또는 "device"): 먼저 호출된 쪽이 그 대화의 마이크와 스피커를 가진다.
         self._listen_src = None          # 지금 듣고 있는 소스 (잠든 동안 None)
         self._out_src = "pc"             # 응답을 재생할 소스 (재생이 끝날 때까지 유지)
-        self._pending_src = None         # 장치 버튼 클릭이 UI의 set_listening(True)로 이어질 때 쓰는 (시각, 소스)
+        self._pending_src = None         # 장치 버튼 클릭이 UI의 set_listening(True)로 이어질 때 쓰는 (시각, 소스, 언어)
+        self._language = "en"            # 마지막으로 깨운 호출어의 언어 (세션의 이름/언어를 정한다)
         self._play, self._lock = bytearray(), threading.Lock()
         self._chime = bytearray()
         try:        # Echo 스피커로 보내는 소리 크기 (0.0~1.0, 기본 1.0)
@@ -242,6 +246,7 @@ class GeminiLiveBrain:
         self._device_port = 0
         self._device_bufs = {}           # 기기 이름 -> 512샘플 블록으로 자르기 전의 입력 버퍼
         self._device_tail_until = 0.0
+        self._device_sent_at = 0.0       # 장치 스피커로 마지막으로 음성을 보낸 시각
         self._device_flush = False
         self._device_state = None
         self._locations = self._load_locations()   # 기기 이름 -> 위치 (PC는 "PC")
@@ -342,12 +347,13 @@ class GeminiLiveBrain:
         if on:
             self._touch()
             if self._listen_src is None:       # 호출어가 아닌 경로(SPACE, 장치 버튼)로 깨운 경우
-                source = "pc"
+                source, language = "pc", "en"      # 호출어 없이 깨우면 기본(APEX)
                 pending, self._pending_src = self._pending_src, None
                 if (pending is not None and time.monotonic() - pending[0] < 1.5
                         and self._device is not None
                         and self._device.is_connected(pending[1][len(DEVICE_PREFIX):])):
-                    source = pending[1]
+                    source, language = pending[1], pending[2]
+                self._set_language(language)
                 self._listen_src = self._out_src = source
                 self._announce_source(source)
                 if source != "pc":             # 장치 버튼으로 불러도 호출어처럼 효과음을 낸다
@@ -453,6 +459,12 @@ class GeminiLiveBrain:
                 kind = ""
             entries.append((name, self.get_location(name), name == "PC" or name in online, kind))
         return entries
+
+    def _set_language(self, language):
+        """이어지는 음성이 어느 호출어의 대화인지 입력 큐에 순서대로 표시한다."""
+        loop = self._loop
+        if loop is not None and self._mic_q is not None:
+            loop.call_soon_threadsafe(self._enqueue, ("language", language))
 
     def _announce_source(self, source):
         """이번 발화를 보낸 기기를 모델에 알려 기본 제어 구역을 정하게 한다."""
@@ -679,7 +691,7 @@ class GeminiLiveBrain:
             del buffer[:step]
             self._handle_mic(DEVICE_PREFIX + name, frame, self.BLOCK)
 
-    def _device_on_button(self, name, action):
+    def _device_on_button(self, name, action, wake=""):
         source = DEVICE_PREFIX + name
         muted = name in self._muted_devices
         if action == "hold":
@@ -699,8 +711,10 @@ class GeminiLiveBrain:
                     self._out_src not in ("pc", source) and self.is_playing):
                 self._notify_busy(name)         # 다른 기기가 대화 중이면 이 호출은 받지 않는다
                 return
-            self._pending_src = (time.monotonic(), source)  # 이어지는 set_listening(True)는 이 장치 쪽
-        self.events.put(("button", action))
+            # 이어지는 set_listening(True)는 이 장치 쪽. 원격 어시스턴트는 호출어도 보낸다.
+            language = "ko" if wake and wake == self.persona.korean_name else "en"
+            self._pending_src = (time.monotonic(), source, language)
+        self.events.put(("button", action, wake))
 
     def _notify_busy(self, name):
         loop, device = self._loop, self._device
@@ -783,10 +797,23 @@ class GeminiLiveBrain:
                 self.level = 0.0
                 continue
             due -= len(chunk)
-            self._device_tail_until = now + 0.4
+            # 잠시 쉬었다 말하기 시작하면 Echo 스피커가 꺼져 있으므로 무음을 앞에 붙인다.
+            lead = self._device_lead_in(name) if now - self._device_sent_at > 0.3 else b""
+            self._device_sent_at = now
+            self._device_tail_until = now + 0.4 + DEVICE_LEAD_IN_SECONDS
             self._ignore_until[source] = now + PLAYBACK_MUTE_SECONDS
             self.level = min(1.0, self._rms(chunk) / 8000)
-            await self._device.send_audio(name, self._scale_for_device(chunk))
+            await self._send_device_pcm(name, lead + self._scale_for_device(chunk))
+
+    def _device_lead_in(self, name):
+        """Echo 용 앞 무음. 원격 어시스턴트(PC)는 스피커가 늘 켜져 있어 필요 없다."""
+        if self._device.kind_of(name) == "assistant":
+            return b""
+        return bytes(int(DEVICE_LEAD_IN_SECONDS * self.OUT_RATE) * 2)
+
+    async def _send_device_pcm(self, name, pcm):
+        for start in range(0, len(pcm), DEVICE_MAX_MESSAGE_BYTES):
+            await self._device.send_audio(name, pcm[start:start + DEVICE_MAX_MESSAGE_BYTES])
 
     def set_device_state(self, state, rgb=None, text=""):
         """UI 상태(sleep/wake/listen/think/speak/error)를 장치에 알린다 (화면이 있는 장치용)."""
@@ -918,6 +945,7 @@ class GeminiLiveBrain:
         self._listening = True
         self._quiet_until = 0.0
         self._play_wake_chime(source)
+        self._set_language(language)
         self._announce_source(source)
         self._in_speech = has_followup_speech
         self._voiced_blocks = MIN_SPEECH_BLOCKS if has_followup_speech else 0
@@ -926,7 +954,9 @@ class GeminiLiveBrain:
             self._last_voice = last_voice
             for chunk in followup_audio:
                 loop.call_soon_threadsafe(self._enqueue, chunk)
-        self.events.put(("wake_word", phrase))
+        # UI 표시용: 인식된 문장이 아니라 설정된 호출어 이름을 보낸다.
+        self.events.put(("wake_word", self.persona.korean_name if language == "ko"
+                         else self.persona.wake_word))
 
     def _enqueue(self, data):
         try:
@@ -984,14 +1014,11 @@ class GeminiLiveBrain:
             name = source[len(DEVICE_PREFIX):]
             if loop is None or self._device is None or not self._device.is_connected(name):
                 return
-            pcm = self._scale_for_device(pcm)
-            half = (len(pcm) // 4) * 2          # 장치 버퍼가 넘치지 않게 둘로 나눠 보낸다
-            parts = [pcm[:half], pcm[half:]]
-
-            def send():
-                for part in parts:
-                    asyncio.ensure_future(self._device.send_audio(name, part))
-            loop.call_soon_threadsafe(send)
+            lead = self._device_lead_in(name)
+            self._ignore_until[source] += len(lead) / (2 * self.OUT_RATE)
+            data = lead + self._scale_for_device(pcm)
+            loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self._send_device_pcm(name, data)))
         else:
             with self._lock:
                 self._chime += pcm
@@ -1039,17 +1066,17 @@ class GeminiLiveBrain:
                     if self._shutdown.is_set():
                         return
                     continue
-                model = self.model
+                model, language = self.model, self._language
                 config = live_session_config(
                     model, self.persona,
-                    self._ha_tools, self._ha_context)
+                    self._ha_tools, self._ha_context, language)
                 reconnect = False
                 async with self.client.aio.live.connect(model=model, config=config) as session:
                     self.events.put(("status", f"Gemini Live 연결됨 ({model})"))
                     retry_delay = 3
                     self._activity = time.monotonic()
                     tasks = [
-                        asyncio.create_task(self._send(session)),
+                        asyncio.create_task(self._send(session, language)),
                         asyncio.create_task(self._recv(session)),
                         asyncio.create_task(self._model_change.wait()),
                         asyncio.create_task(self._shutdown.wait()),
@@ -1161,7 +1188,7 @@ class GeminiLiveBrain:
             elif time.monotonic() - self._activity > self.IDLE_CLOSE_SECONDS:
                 return
 
-    async def _send(self, session):
+    async def _send(self, session, language):
         while True:
             chunk = await self._mic_q.get()
             if self._queue_overflow_reported and (
@@ -1170,6 +1197,14 @@ class GeminiLiveBrain:
             if chunk is None:
                 await session.send_realtime_input(audio_stream_end=True)
                 continue
+            if isinstance(chunk, tuple) and chunk[0] == "language":
+                self._language = chunk[1]
+                if chunk[1] == language:
+                    continue
+                # 다른 호출어: 이전 이름/언어/대화가 섞이지 않게 새 세션을 연다.
+                # 뒤에 쌓인 음성은 큐에 남아 새 세션으로 간다.
+                self._turn_audio = False
+                return
             if isinstance(chunk, tuple) and chunk[0] == "context":
                 try:
                     await session.send_client_content(
@@ -1406,8 +1441,15 @@ def korean_call_forms(name):
 
 
 def live_session_config(
-    model, persona: Persona, home_assistant_tools=(), home_assistant_context=""
+    model, persona: Persona, home_assistant_tools=(), home_assistant_context="",
+    language="en",
 ):
+    """language 는 깨운 호출어의 언어. 이름과 언어가 섞이지 않게 해당 쪽 지시만 넣는다."""
+    korean = language == "ko" and bool(persona.korean_name)
+    name, wake_word, personality = persona.name, persona.wake_word, persona.personality_prompt
+    if korean:
+        name, wake_word = persona.korean_display_name, persona.korean_name
+        personality = personality.replace("Speak english. ", "").replace(persona.name, name)
     color_names = ", ".join(persona.named_eye_colors)
     motor_assignments = "; ".join(
         f"{motor.motor_id}: {motor.description}" for motor in MOTOR_MODELS)
@@ -1450,8 +1492,8 @@ def live_session_config(
     if home_assistant_tools:
         tools[0]["function_declarations"].extend(home_assistant_tools)
     system_instruction = (
-        f"You are {persona.name}. {persona.personality_prompt} "
-        f"The local wake word '{persona.wake_word}' activated this conversation. "
+        f"You are {name}. {personality} "
+        f"The local wake word '{wake_word}' activated this conversation. "
         "Treat the user's following speech as addressed to you. "
         "When asked to move the robot's eye or mechanical parts, use "
         "set_motor_position with the matching motor ID. "
@@ -1480,21 +1522,21 @@ def live_session_config(
         "'집 전체'). For a vague request like 'turn off the lights', act only on "
         "the current area's lights."
     )
-    if persona.korean_name:
+    if korean:
         system_instruction += (
-            f" Your primary name is {persona.name}; answer to it. You also have a "
-            f"Korean name, '{persona.korean_name}', and answer to that as well. "
-            "Speak English by default. As soon as the user addresses you by your "
-            "Korean name (" + ", ".join(
-                f"'{form}'" for form in korean_call_forms(persona.korean_name))
-            + ", or its romanization), "
-            "switch to natural spoken Korean and keep replying only in Korean for "
-            "the rest of the conversation, keeping the same personality and "
-            "delivering jokes and tone in Korean rather than translating word for "
-            f"word. If the user later calls you {persona.name} again, switch back "
-            "to English. Do not announce the switch beyond one short, natural "
-            "acknowledgement."
-        )
+            f"\nName and language rule (overrides anything above): your only name "
+            f"is '{name}'. Always call yourself '{name}' and never use any other "
+            "name for yourself. Speak natural spoken Korean (존댓말) by default, "
+            "including jokes and tone, rather than translating word for word. "
+            "Accent directions above apply only if you are asked to speak English. "
+            "Use another language only when the user explicitly asks for it.")
+    else:
+        system_instruction += (
+            f"\nName and language rule (overrides anything above): your only name "
+            f"is {name}. Always call yourself {name} and never use any other name "
+            "for yourself. Speak English by default, even if the user speaks "
+            "another language. Use another language only when the user explicitly "
+            "asks for it.")
     if home_assistant_context:
         system_instruction += (
             "\nHome Assistant startup inventory (snapshot):\n"
@@ -1509,15 +1551,14 @@ def live_session_config(
         "voice_config": {"prebuilt_voice_config": {"voice_name": persona.voice}},
     }
     if model.startswith(("gemini-4-live", "gemini-3.8-live")):
-        speech_config["language_code"] = persona.language_code
+        speech_config["language_code"] = "ko-KR" if korean else persona.language_code
     return {
         "response_modalities": ["AUDIO"],
         "system_instruction": system_instruction,
         "tools": tools,
         "speech_config": speech_config,
         "input_audio_transcription": {
-            "custom_vocabulary": [
-                word for word in (persona.wake_word, persona.korean_name) if word],
+            "custom_vocabulary": [wake_word],
         },
         "output_audio_transcription": {},
     }

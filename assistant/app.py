@@ -38,6 +38,7 @@ class AssistantApp:
         self.avatar_state = "idle"
         self.custom_color = None   # set_eye_color 도구로 지정된 색 (listen/speak에 적용)
         self.wake_at = 0.0
+        self.woken_by = ""         # 이번 대화를 깨운 호출어 (버튼이면 "버튼")
         self.last_activity = time.monotonic()
         self.tool_done_pending = False
 
@@ -656,7 +657,13 @@ class AssistantApp:
             self.awaiting_response = False
             self.response_complete = False
             self.wake_at = time.monotonic()
-            self._set_status("호출어 인식 · 말씀해 주세요", "wake")
+            if kind == "wake_word":
+                self.woken_by = event[1]
+            else:       # 원격 어시스턴트의 호출은 버튼 신호에 호출어가 실려 온다
+                self.woken_by = (event[2] if len(event) > 2 else "") or "버튼"
+            self._set_status(
+                (f"'{self.woken_by}' 호출" if self.woken_by != "버튼" else "버튼 호출")
+                + " · 말씀해 주세요", "wake")
         elif kind == "speech_start":
             self.awaiting_response = False
             self.response_complete = False
@@ -688,10 +695,14 @@ class AssistantApp:
             speaker, message = event[1], event[2]
             if speaker == "user":
                 device = event[3] if len(event) > 3 and event[3] else ""
+                origin = " · ".join(part for part in (device, self.woken_by) if part)
                 self._append_message(
-                    f"나 ({device})" if device else "나", message, "user")
+                    f"나 ({origin})" if origin else "나", message, "user")
             else:
-                self._append_message(self.persona.name, message, "assistant")
+                korean = self.woken_by and self.woken_by == self.persona.korean_name
+                self._append_message(
+                    self.persona.korean_display_name if korean else self.persona.name,
+                    message, "assistant")
         elif kind == "tool":
             if event[1] == "set_eye_color" and isinstance(event[2], dict):
                 self.custom_color = self.persona.named_eye_colors.get(

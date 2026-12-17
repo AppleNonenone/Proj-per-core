@@ -298,13 +298,14 @@ class RemoteBrain:
         if language == "ko" and wake_started_at is not None:
             cut_at = wake_started_at        # 한국어 이름은 Gemini 가 듣고 언어를 바꾸도록 함께 보낸다
         self._listening = True
-        self._send_json({"type": "button", "action": "click"})
+        word = self.persona.korean_name if language == "ko" else self.persona.wake_word
+        self._send_json({"type": "button", "action": "click", "wake": word})
         for captured_at, chunk in buffered:     # 호출어 바로 뒤에 이어 말한 부분
             offset = max(0, int((cut_at - captured_at) * IN_RATE))
             chunk = chunk[min(len(chunk), offset * 2):]
             if chunk:
                 self._send_binary(chunk)
-        self.events.put(("wake_word", phrase))
+        self.events.put(("wake_word", word))
 
     def _on_out(self, outdata, frames, t, status):
         n = frames * 2

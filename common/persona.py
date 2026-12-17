@@ -19,7 +19,17 @@ class Persona:
     listen_timeout_seconds: float
     eye_colors: dict[str, tuple[int, int, int]]
     named_eye_colors: dict[str, tuple[int, int, int]]
-    korean_name: str = ""   # 한국어 호칭. 이 이름으로 부르면 이후 한국어로 답한다 (선택)
+    korean_name: str = ""   # 한국어 호칭. 이 이름으로 부르면 한국어 인격으로 대화한다 (선택)
+
+    @property
+    def korean_display_name(self):
+        """부르는 말에서 호격 조사를 뗀 이름 (춘식아 -> 춘식이, 철수야 -> 철수)."""
+        name = self.korean_name
+        if len(name) > 2 and name.endswith("아"):
+            return name[:-1] + "이"
+        if len(name) > 2 and name.endswith("야"):
+            return name[:-1]
+        return name
 
 
 def _required_text(data, key, section):

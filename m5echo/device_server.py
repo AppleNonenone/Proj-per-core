@@ -18,6 +18,7 @@ Protocol (version 1), several devices at once (Echo, remote assistants):
   device -> PC  binary  16-bit little-endian mono PCM, 16 kHz   (microphone)
   PC -> device  binary  16-bit little-endian mono PCM, 24 kHz   (Gemini voice, real-time paced)
   device -> PC  text  {"type":"button","action":"click"|"hold"}
+                      (원격 어시스턴트가 호출어로 깨우면 "wake":"<호출어>" 를 함께 보낸다)
   PC -> device  text  {"type":"flush"}                           (drop queued playback)
   PC -> device  text  {"type":"state","state":"sleep|wake|listen|think|speak|error","color":[r,g,b],"text":"..."}
 """
@@ -42,7 +43,7 @@ def _local_ipv4s():
 
 
 class DeviceServer:
-    """콜백: on_audio(name, pcm) on_button(name, action) on_connection(connected, name)
+    """콜백: on_audio(name, pcm) on_button(name, action, wake) on_connection(connected, name)
     on_command(name, command, value). 연결된 기기는 이름(name)으로 구분한다."""
 
     def __init__(self, token, port, on_audio, on_button, on_connection,
@@ -183,7 +184,8 @@ class DeviceServer:
                 if not isinstance(data, dict):
                     continue
                 if data.get("type") == "button":
-                    self.on_button(name, str(data.get("action", "click")))
+                    self.on_button(name, str(data.get("action", "click")),
+                                   str(data.get("wake") or "")[:40])
                 elif (data.get("type") == "cmd" and kind == "assistant"
                         and self.on_command is not None):
                     self.on_command(name, str(data.get("name", "")), data.get("value"))

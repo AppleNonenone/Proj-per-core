@@ -141,10 +141,12 @@ combination uses different pins and is not covered by this firmware.
 
 ## Names and languages
 
-`agent.name` (APEX) is the primary name and the English wake word. `agent.korean_name`
-(default 춘식아) is a second name: saying "춘식아" wakes the core, and from then on it
-answers in Korean until you call it APEX again. The English wake word is not sent to
-Gemini; the Korean name is, so Gemini hears it and switches language. Korean wake
+Each wake word has its own name and language, and the two are never mixed.
+`agent.wake_word` ("hey apex") starts a conversation as `agent.name` (APEX), in English.
+`agent.korean_name` (default 춘식아) starts one as 춘식이, in Korean. Another language is
+used only when you ask for it. Waking with the other wake word opens a new Gemini
+session, so the earlier conversation is not carried over. Waking with a button uses
+APEX. The English wake word is not sent to Gemini; the Korean name is. Korean wake
 detection runs locally with `models/vosk-model-small-ko-0.22` (override with
 `APEX_KO_MODEL_PATH`); it listens only for the name plus common Korean filler words, so
 unusual speech can still be misheard as the name or the name missed. Remove
