@@ -10,6 +10,7 @@ is_playing, level(0~1, 출력 음량), close()
 """
 import asyncio, collections, json, os, queue, threading, time
 
+from common import ha_names
 from common.paths import ENV_PATH, HA_CACHE_PATH, LOCATIONS_PATH, MODELS_DIR
 from common.persona import Persona, save_persona_model
 from common.hal import MOTOR_MODELS
@@ -1296,6 +1297,8 @@ class GeminiLiveBrain:
                         if tool_name in self._ha_aliases:
                             remote_name = self._ha_aliases[tool_name]
                             display_name = remote_name
+                            arguments = ha_names.resolve_arguments(
+                                arguments, self._ha_context)
                             self.events.put(("tool", remote_name, arguments))
                             self.events.put((
                                 "ha_status", f"Home Assistant 도구 실행: {remote_name}", False))
@@ -1316,6 +1319,8 @@ class GeminiLiveBrain:
                                         self._ha.call_tool(remote_name, arguments),
                                         timeout=HA_TOOL_TIMEOUT)
                                 if "error" in response:
+                                    response.update(ha_names.failure_hint(
+                                        arguments, self._ha_context))
                                     self.events.put((
                                         "ha_status",
                                         f"Home Assistant 도구 오류: {remote_name}",
@@ -1547,6 +1552,7 @@ def live_session_config(
             "If an item is not present or a tool fails, do not claim that the "
             "requested action succeeded."
         )
+        system_instruction += ha_names.instruction(home_assistant_context)
     speech_config = {
         "voice_config": {"prebuilt_voice_config": {"voice_name": persona.voice}},
     }
